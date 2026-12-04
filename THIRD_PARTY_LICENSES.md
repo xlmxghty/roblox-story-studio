@@ -1,6 +1,6 @@
 # Third-party licenses
 
-Status: **stage 1**. Only the components below are in the app today. Components planned for later
+Status: **stage 3**. Only the components below are in the app today. Components planned for later
 stages are listed separately and are **not yet verified or included**.
 
 ## Included now
@@ -11,6 +11,18 @@ stages are listed separately and are **not yet verified or included**.
 | React, React DOM | 19.x | MIT |
 | mammoth (reads `.docx`) | 1.13 | BSD-2-Clause |
 | Rust crates pulled in by Tauri (≈450 incl. other platforms) | see `src-tauri/Cargo.lock` | mostly MIT / Apache-2.0; a few MPL-2.0 (file-level copyleft, used unmodified), Unicode-3.0, BSD-3-Clause, Zlib |
+
+Added in v0.2.0 (Rust, macOS build):
+
+| Component | License |
+|---|---|
+| `keyring` (macOS Keychain access) and `security-framework` | MIT OR Apache-2.0 |
+| `reqwest` (HTTP client used for the optional Gemini call) | MIT OR Apache-2.0 |
+| `rustls` | Apache-2.0 OR ISC OR MIT |
+| `rustls-webpki`, `untrusted` | ISC |
+| `ring` | Apache-2.0 AND ISC |
+| `webpki-roots` (Mozilla CA list) | CDLA-Permissive-2.0 (permissive; keep its license text when redistributing) |
+| `serde`, `serde_json` | MIT OR Apache-2.0 |
 
 Dev-only tools (Vite, Vitest, TypeScript, Testing Library, jsdom) are not shipped in the app.
 

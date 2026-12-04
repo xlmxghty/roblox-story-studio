@@ -25,6 +25,12 @@ backgrounds/ audio/ subtitles/ scenes/ renders/ cache/   (reserved)
 `project.json` has `schemaVersion`; newer versions are refused rather than overwritten. A damaged file is restored
 from `project.json.bak`; the damaged copy is kept as `project.json.corrupt-<time>`.
 
+## Story analysis (stage 3)
+`src/core/analysis`: `rulesA` / `rulesB` (local), `gemini` (prompt, schema, chunking, validation, flags), `builder` (shared model builder),
+`scenes` (derived scenes). The analysis is one JSON file (`script/analysis.json`) with `basedOnScriptSha256`, so a changed script is detectable.
+Scenes are never stored: they are computed from lines + locations, so editing a line or location cannot leave them out of sync.
+The Gemini HTTP call and the Keychain live in Rust (`src-tauri/src/gemini.rs`, `secrets.rs`); there is intentionally no command that returns the key.
+
 ## Targeted regeneration (planned design, stage 3+)
 Every generated artifact (audio of one line, one background, one cutout) will record the SHA-256 of its inputs
 (text + voice + speed; location description + style; source image). Editing one input invalidates only artifacts whose

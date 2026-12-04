@@ -1,7 +1,22 @@
 import type { FileSystem } from "../core/fs";
+import type { GeminiTransport } from "../core/analysis/gemini";
 import type { PickedFile } from "../core/types";
 
 export type PickKind = "script" | "images";
+export type SecretName = "gemini_api_key";
+
+/** Secrets live in the macOS Keychain. The web view can store or delete one but can never read it back. */
+export interface Secrets {
+  has(name: SecretName): Promise<boolean>;
+  set(name: SecretName, value: string): Promise<void>;
+  remove(name: SecretName): Promise<void>;
+}
+
+/** Non-secret app settings (e.g. the Gemini model name). */
+export interface AppSettings {
+  get(key: string): string | null;
+  set(key: string, value: string): void;
+}
 
 /** Everything the UI needs from the host. Tauri in the app, fakes in tests. */
 export interface Platform {
@@ -11,4 +26,7 @@ export interface Platform {
   pickFiles(kind: PickKind, multiple: boolean): Promise<PickedFile[]>;
   revealInFinder(path: string): Promise<void>;
   autosaveMs: number;
+  secrets: Secrets;
+  settings: AppSettings;
+  gemini: GeminiTransport;
 }

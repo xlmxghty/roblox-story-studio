@@ -7,6 +7,7 @@ import { useApp } from "./context";
 import { useProjectImage } from "./hooks";
 import { Segmented } from "./Segmented";
 import { baseName } from "./NewProjectScreen";
+import { AnalysisTab } from "./AnalysisTab";
 
 type SaveState = "saved" | "saving" | "unsaved" | "error";
 
@@ -59,7 +60,7 @@ export function ProjectScreen(props: { dir: string; onBack: () => void }) {
   const [project, setProject] = useState<LoadedProject | null>(null);
   const [data, setData] = useState<ProjectData | null>(null);
   const [text, setText] = useState("");
-  const [tab, setTab] = useState<"script" | "characters">("script");
+  const [tab, setTab] = useState<"script" | "analysis" | "characters">("script");
   const [save, setSave] = useState<SaveState>("saved");
   const [message, setMessage] = useState<string | null>(null);
   const [title, setTitle] = useState("");
@@ -231,6 +232,9 @@ export function ProjectScreen(props: { dir: string; onBack: () => void }) {
         <button role="tab" aria-selected={tab === "script"} className={tab === "script" ? "tab active" : "tab"} onClick={() => setTab("script")}>
           {t("tabScript")}
         </button>
+        <button role="tab" aria-selected={tab === "analysis"} className={tab === "analysis" ? "tab active" : "tab"} onClick={() => setTab("analysis")}>
+          {t("tabAnalysis")}
+        </button>
         <button role="tab" aria-selected={tab === "characters"} className={tab === "characters" ? "tab active" : "tab"} onClick={() => setTab("characters")}>
           {t("tabCharacters")} ({data.characters.length})
         </button>
@@ -247,6 +251,8 @@ export function ProjectScreen(props: { dir: string; onBack: () => void }) {
           <textarea rows={22} value={text} onChange={(e) => onTextChange(e.target.value)} aria-label={t("fieldScript")} placeholder={t("scriptPlaceholder")} />
         </div>
       )}
+
+      {tab === "analysis" && <AnalysisTab dir={dir} data={data} flushScript={flush} onData={setData} />}
 
       {tab === "characters" && (
         <div>

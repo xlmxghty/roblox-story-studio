@@ -1,4 +1,6 @@
 import { AppError, type Lang } from "../core/types";
+import { GeminiError, InvalidAiResponse } from "../core/analysis/gemini";
+import { AnalysisCancelled } from "../core/analysis/gemini";
 import { en, type Dict } from "./en";
 import { ru } from "./ru";
 
@@ -22,7 +24,25 @@ export function detectUiLanguage(navigatorLang: string | undefined): Lang {
   return navigatorLang?.toLowerCase().startsWith("ru") ? "ru" : "en";
 }
 
+function describeGemini(e: GeminiError, t: Translate): string {
+  const msg = e.message;
+  switch (e.code) {
+    case "no_key": return t("errGeminiNoKey");
+    case "network": return t("errGeminiNetwork");
+    case "auth": return t("errGeminiAuth", { msg });
+    case "quota": return t("errGeminiQuota", { msg });
+    case "bad_request": return t("errGeminiBad", { msg });
+    case "blocked": return t("errGeminiBlocked", { msg });
+    case "server": return t("errGeminiServer", { msg });
+    case "empty": return t("errGeminiEmpty", { msg });
+    default: return t("errGeminiUnknown", { msg });
+  }
+}
+
 export function describeError(e: unknown, t: Translate): string {
+  if (e instanceof GeminiError) return describeGemini(e, t);
+  if (e instanceof InvalidAiResponse) return t("errAiInvalid");
+  if (e instanceof AnalysisCancelled) return t("cancelled");
   if (e instanceof AppError) {
     const name = e.detail ?? "";
     switch (e.code) {

@@ -2,6 +2,7 @@ import { basename, join, readText, writeBytesAtomic, writeText, type FileSystem 
 import { sha256Hex } from "./hash";
 import { assertValidImage } from "./images";
 import { scriptExtension } from "./textImport";
+import type { Analysis } from "./analysis/types";
 import {
   AppError,
   SCHEMA_VERSION,
@@ -18,6 +19,7 @@ import {
 
 const PROJECT_FILE = "project.json";
 const STORY_FILE = "script/story.txt";
+const ANALYSIS_FILE = "script/analysis.json";
 /** Folders created for every project. Later stages fill them; creating them now fixes the layout. */
 const SUBDIRS = [
   "script",
@@ -71,6 +73,12 @@ function isProjectData(x: unknown): x is ProjectData {
     o.script !== null &&
     Array.isArray(o.characters)
   );
+}
+
+function isAnalysis(x: unknown): x is Analysis {
+  if (typeof x !== "object" || x === null) return false;
+  const o = x as Record<string, unknown>;
+  return o.version === 1 && Array.isArray(o.characters) && Array.isArray(o.locations) && Array.isArray(o.lines) && typeof o.basedOnScriptSha256 === "string";
 }
 
 export class ProjectRepository {
@@ -177,6 +185,42 @@ export class ProjectRepository {
       throw new AppError("project_newer_version", "Project was created by a newer version of the app");
     }
     return data;
+  }
+
+
+  // ---------- story analysis ----------
+
+  /** Saves the analysis next to the script (atomic, previous version kept as .bak) and records a summary in project.json. */
+  saveAnalysis(dir: string, analysis: Analysis): Promise<ProjectData> {
+    return this.update(dir, async (d) => {
+      const abs = join(dir, ANALYSIS_FILE);
+      if (await this.fs.exists(abs)) await this.fs.copy(abs, `${abs}.bak`);
+      analysis.updatedAt = this.iso();
+      await writeBytesAtomic(this.fs, abs, new TextEncoder().encode(JSON.stringify(analysis, null, 2)));
+      d.analysis = {
+        file: ANALYSIS_FILE,
+        method: analysis.method,
+        basedOnScriptSha256: analysis.basedOnScriptSha256,
+        updatedAt: analysis.updatedAt,
+        lineCount: analysis.lines.length,
+        needsReviewCount: analysis.lines.filter((l) => l.needsReview).length,
+      };
+      d.status = "analyzed";
+    });
+  }
+
+  async loadAnalysis(dir: string): Promise<Analysis | null> {
+    const abs = join(dir, ANALYSIS_FILE);
+    for (const path of [abs, `${abs}.bak`]) {
+      if (!(await this.fs.exists(path))) continue;
+      try {
+        const parsed: unknown = JSON.parse(await readText(this.fs, path));
+        if (isAnalysis(parsed)) return parsed;
+      } catch {
+        /* try the backup */
+      }
+    }
+    return null;
   }
 
   // ---------- writing ----------

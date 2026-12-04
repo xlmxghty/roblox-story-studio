@@ -2,7 +2,9 @@ export type Lang = "ru" | "en";
 export type VideoFormat = "16:9" | "9:16";
 export type ScriptSource = "paste" | "txt" | "docx";
 export type ImageMime = "image/png" | "image/jpeg" | "image/webp";
-export type ProjectStatus = "draft";
+export type ProjectStatus = "draft" | "analyzed";
+
+import type { AnalysisSummary } from "./analysis/types";
 
 export const SCHEMA_VERSION = 1;
 
@@ -48,6 +50,8 @@ export interface ProjectData {
   updatedAt: string;
   script: ScriptMeta;
   characters: Character[];
+  /** Present once the story has been analysed. The analysis itself is in script/analysis.json. */
+  analysis?: AnalysisSummary;
 }
 
 export interface LoadedProject {

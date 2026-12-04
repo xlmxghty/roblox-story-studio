@@ -1,6 +1,9 @@
-// Stage 1: the Rust side only hosts the window and the file/dialog/opener plugins.
-// All project logic lives in the TypeScript core (src/core) so it can be unit-tested.
-// Later stages add commands here: keychain, ONNX background removal, Piper, FFmpeg.
+// The Rust side hosts the window and plugins and holds everything that must not run in the web view:
+// Keychain access and the Gemini HTTP call. Project logic lives in the TypeScript core (src/core).
+// Later stages add: ONNX background removal, Piper, FFmpeg.
+
+mod gemini;
+mod secrets;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -8,6 +11,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
+        .invoke_handler(tauri::generate_handler![
+            secrets::secret_set,
+            secrets::secret_has,
+            secrets::secret_delete,
+            gemini::gemini_generate
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Roblox Story Studio");
 }

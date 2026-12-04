@@ -2,16 +2,22 @@
 
 A macOS app that turns a written story into a Roblox-style video (YouTube, Shorts, TikTok, Reels).
 
-> **Status: v0.1.0 — stage 1 (foundation).** Projects, script import and character import work.
-> Story analysis, background removal, voices, subtitles and video export are **not implemented yet**.
-> See [STATUS.md](STATUS.md) for the exact list.
+> **Status: v0.2.0 — stage 3 (story analysis).** Projects, script/character import and story analysis work.
+> Background removal, backgrounds, voices, subtitles and video export are **not implemented yet**.
+> See [STATUS.md](STATUS.md) for the exact list of what is and is not verified.
 
-## What works in v0.1.0
+## What works in v0.2.0
 - Create, save, close and reopen projects (stored in `~/Documents/Roblox Story Studio/Projects`).
 - Story language (Russian / English) and video format (16:9 / 9:16) per project; Russian and English interface.
 - Story text: paste, import `.txt` (UTF-8, UTF-16, Windows-1251) or `.docx`; autosave.
 - Character images (PNG / JPG / WEBP): stored byte-for-byte unchanged; rename, replace (old original kept), remove from project (file kept).
 - Crash-safe saving with automatic backup/restore of `project.json`.
+- **Story analysis** (tab *Analysis*): characters, lines, speakers, emotions, locations, scenes, estimated speech time.
+  - Format A (`Name: line`) is analysed fully locally, no key needed. Location markers: `[Location: School | description]`.
+  - Literary text: locally, only when a name stands next to the speech (everything else is flagged for review), or with **Gemini** (optional API key stored in the macOS Keychain).
+  - Unclear speakers are never guessed: they are flagged "needs review". Everything can be edited by hand; edits autosave.
+  - Several lines in one place form one scene; returning to a place reuses its location (and later its background).
+  - Details: [docs/SCRIPT_FORMATS.md](docs/SCRIPT_FORMATS.md).
 
 ## Install
 1. Download the DMG for your Mac from the Releases page or the GitHub Actions artifact:

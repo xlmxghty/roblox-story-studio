@@ -7,19 +7,14 @@ import { describe, expect, it } from "vitest";
 import { App } from "../src/app/App";
 import { AppProvider } from "../src/app/context";
 import type { PickedFile } from "../src/core/types";
-import type { PickKind, Platform } from "../src/platform/types";
-import { fixture, nodeFs, tempRoot } from "./helpers/nodeFs";
+import type { Platform } from "../src/platform/types";
+import { fakePlatform } from "./helpers/platform";
+import { fixture, tempRoot } from "./helpers/nodeFs";
 
 function makePlatform(root: string, queue: PickedFile[][]): Platform {
-  return {
-    fs: nodeFs,
-    projectsRoot: root,
-    autosaveMs: 50,
-    async pickFiles(_k: PickKind) {
-      return queue.shift() ?? [];
-    },
-    async revealInFinder() {},
-  };
+  const p = fakePlatform(root);
+  p.queue = queue;
+  return p;
 }
 
 function mount(platform: Platform, lang: "ru" | "en") {
