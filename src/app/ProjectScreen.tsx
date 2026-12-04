@@ -1,0 +1,275 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { assertValidImage } from "../core/images";
+import { join } from "../core/fs";
+import { importScriptFile } from "../core/textImport";
+import type { Character, LoadedProject, ProjectData } from "../core/types";
+import { useApp } from "./context";
+import { useProjectImage } from "./hooks";
+import { Segmented } from "./Segmented";
+import { baseName } from "./NewProjectScreen";
+
+type SaveState = "saved" | "saving" | "unsaved" | "error";
+
+function CharacterCard(props: {
+  dir: string;
+  c: Character;
+  onRename: (name: string) => void;
+  onReplace: () => void;
+  onRemove: () => void;
+}) {
+  const { t } = useApp();
+  const { c } = props;
+  const url = useProjectImage(props.dir, c.image.file, c.image.mime);
+  const [name, setName] = useState(c.name);
+  useEffect(() => setName(c.name), [c.name]);
+  const commit = () => {
+    if (name.trim() !== c.name) props.onRename(name);
+  };
+  return (
+    <div className="card char-card">
+      <div className="char-img">{url && <img src={url} alt={c.name} />}</div>
+      <div className="card-body">
+        <input
+          value={name}
+          aria-label={t("characterNamePlaceholder")}
+          onChange={(e) => setName(e.target.value)}
+          onBlur={commit}
+          onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
+        />
+        <p className="muted small">
+          {t("imageInfo", { type: c.image.mime.replace("image/", "").toUpperCase(), kb: Math.max(1, Math.round(c.image.bytes / 1024)) })}
+        </p>
+        {c.previousImages.length > 0 && <p className="muted small">{t("previousImagesKept", { n: c.previousImages.length })}</p>}
+        <div className="row">
+          <button className="btn" onClick={props.onReplace}>
+            {t("replaceImage")}
+          </button>
+          <button className="btn" onClick={props.onRemove}>
+            {t("remove")}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function ProjectScreen(props: { dir: string; onBack: () => void }) {
+  const { repo, platform, t, err, confirm } = useApp();
+  const { dir } = props;
+  const [project, setProject] = useState<LoadedProject | null>(null);
+  const [data, setData] = useState<ProjectData | null>(null);
+  const [text, setText] = useState("");
+  const [tab, setTab] = useState<"script" | "characters">("script");
+  const [save, setSave] = useState<SaveState>("saved");
+  const [message, setMessage] = useState<string | null>(null);
+  const [title, setTitle] = useState("");
+
+  const pending = useRef<string | null>(null);
+  const timer = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    let alive = true;
+    repo
+      .load(dir)
+      .then((p) => {
+        if (!alive) return;
+        setProject(p);
+        setData(p.data);
+        setText(p.scriptText);
+        setTitle(p.data.name);
+      })
+      .catch((e) => alive && setMessage(err(e)));
+    return () => {
+      alive = false;
+    };
+  }, [repo, dir, err]);
+
+  const flush = useCallback(async () => {
+    window.clearTimeout(timer.current);
+    const value = pending.current;
+    if (value === null) return;
+    pending.current = null;
+    setSave("saving");
+    try {
+      const d = await repo.saveScript(dir, value);
+      setData(d);
+      setSave(pending.current === null ? "saved" : "unsaved");
+    } catch (e) {
+      pending.current = pending.current ?? value;
+      setSave("error");
+      setMessage(t("saveFailed", { msg: err(e) }));
+    }
+  }, [repo, dir, t, err]);
+
+  // Never lose typed text: flush when leaving the screen or the window.
+  useEffect(() => {
+    const onHide = () => void flush();
+    window.addEventListener("blur", onHide);
+    window.addEventListener("beforeunload", onHide);
+    return () => {
+      window.removeEventListener("blur", onHide);
+      window.removeEventListener("beforeunload", onHide);
+      void flush();
+    };
+  }, [flush]);
+
+  const onTextChange = (value: string) => {
+    setText(value);
+    pending.current = value;
+    setSave("unsaved");
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => void flush(), platform.autosaveMs);
+  };
+
+  const guard = async <T,>(job: () => Promise<T>): Promise<T | undefined> => {
+    setMessage(null);
+    try {
+      return await job();
+    } catch (e) {
+      setMessage(err(e));
+      return undefined;
+    }
+  };
+
+  async function importScript() {
+    await guard(async () => {
+      const [file] = await platform.pickFiles("script", false);
+      if (!file) return;
+      const res = await importScriptFile(file.name, file.bytes);
+      if (text.trim() !== "" && !(await confirm(t("replaceScriptConfirm")))) return;
+      window.clearTimeout(timer.current);
+      pending.current = null;
+      setText(res.text);
+      setSave("saving");
+      setData(await repo.saveScript(dir, res.text, { source: res.source, original: file }));
+      setSave("saved");
+    });
+  }
+
+  async function addImages() {
+    await guard(async () => {
+      const files = await platform.pickFiles("images", true);
+      for (const f of files) {
+        assertValidImage(f.name, f.bytes);
+        setData(await repo.addCharacter(dir, baseName(f.name), f));
+      }
+    });
+  }
+
+  async function replaceImage(c: Character) {
+    await guard(async () => {
+      const [f] = await platform.pickFiles("images", false);
+      if (!f) return;
+      assertValidImage(f.name, f.bytes);
+      setData(await repo.replaceCharacterImage(dir, c.id, f));
+    });
+  }
+
+  async function removeCharacter(c: Character) {
+    if (!(await confirm(t("removeCharacterConfirm", { name: c.name })))) return;
+    await guard(async () => setData(await repo.removeCharacter(dir, c.id)));
+  }
+
+  async function back() {
+    await flush();
+    props.onBack();
+  }
+
+  if (!data || !project) {
+    return <section>{message ? <p className="error">{message}</p> : null}<button className="btn" onClick={props.onBack}>{t("back")}</button></section>;
+  }
+
+  const saveLabel =
+    save === "saved" ? t("saved") : save === "saving" ? t("saving") : save === "unsaved" ? t("unsaved") : t("saveFailed", { msg: "" });
+
+  return (
+    <section>
+      <header className="project-head">
+        <button className="btn" onClick={() => void back()}>
+          ← {t("back")}
+        </button>
+        <input
+          className="title-input"
+          value={title}
+          aria-label={t("fieldName")}
+          onChange={(e) => setTitle(e.target.value)}
+          onBlur={() => title.trim() !== data.name && void guard(async () => setData(await repo.updateSettings(dir, { name: title })))}
+        />
+        <span className={`save-state ${save}`} role="status">
+          {saveLabel}
+        </span>
+        <button className="btn" onClick={() => void platform.revealInFinder(join(dir, "project.json"))}>
+          {t("showInFinder")}
+        </button>
+      </header>
+
+      <div className="row wrap settings-row">
+        <Segmented
+          label={t("fieldLanguage")}
+          value={data.language}
+          onChange={(language) => void guard(async () => setData(await repo.updateSettings(dir, { language })))}
+          options={[
+            { value: "ru", label: t("langRu") },
+            { value: "en", label: t("langEn") },
+          ]}
+        />
+        <Segmented
+          label={t("fieldFormat")}
+          value={data.format}
+          onChange={(format) => void guard(async () => setData(await repo.updateSettings(dir, { format })))}
+          options={[
+            { value: "16:9", label: "16:9" },
+            { value: "9:16", label: "9:16" },
+          ]}
+        />
+      </div>
+
+      {project.recovered && <p className="notice">{t("recoveredNotice")}</p>}
+      {message && <p className="error" role="alert">{message}</p>}
+
+      <nav className="tabs" role="tablist">
+        <button role="tab" aria-selected={tab === "script"} className={tab === "script" ? "tab active" : "tab"} onClick={() => setTab("script")}>
+          {t("tabScript")}
+        </button>
+        <button role="tab" aria-selected={tab === "characters"} className={tab === "characters" ? "tab active" : "tab"} onClick={() => setTab("characters")}>
+          {t("tabCharacters")} ({data.characters.length})
+        </button>
+      </nav>
+
+      {tab === "script" && (
+        <div className="field">
+          <div className="row between">
+            <small className="muted">{t("scriptStats", { n: [...text].length })}</small>
+            <button className="btn" onClick={() => void importScript()}>
+              {t("importScript")}
+            </button>
+          </div>
+          <textarea rows={22} value={text} onChange={(e) => onTextChange(e.target.value)} aria-label={t("fieldScript")} placeholder={t("scriptPlaceholder")} />
+        </div>
+      )}
+
+      {tab === "characters" && (
+        <div>
+          <div className="row end">
+            <button className="btn primary" onClick={() => void addImages()}>
+              + {t("addImages")}
+            </button>
+          </div>
+          {data.characters.length === 0 && <p className="muted">{t("noCharacters")}</p>}
+          <div className="grid">
+            {data.characters.map((c) => (
+              <CharacterCard
+                key={c.id}
+                dir={dir}
+                c={c}
+                onRename={(name) => void guard(async () => setData(await repo.renameCharacter(dir, c.id, name)))}
+                onReplace={() => void replaceImage(c)}
+                onRemove={() => void removeCharacter(c)}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

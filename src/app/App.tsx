@@ -1,0 +1,41 @@
+import { useState } from "react";
+import { useApp } from "./context";
+import { NewProjectScreen } from "./NewProjectScreen";
+import { ProjectScreen } from "./ProjectScreen";
+import { ProjectsScreen } from "./ProjectsScreen";
+import { SettingsScreen } from "./SettingsScreen";
+
+type View = { name: "projects" } | { name: "new" } | { name: "settings" } | { name: "project"; dir: string };
+
+export function App() {
+  const { t } = useApp();
+  const [view, setView] = useState<View>({ name: "projects" });
+  const [listKey, setListKey] = useState(0);
+  const go = (v: View) => {
+    setListKey((k) => k + 1);
+    setView(v);
+  };
+  const inProjects = view.name === "projects" || view.name === "new" || view.name === "project";
+
+  return (
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="brand">{t("appName")}</div>
+        <button className={inProjects ? "nav active" : "nav"} onClick={() => go({ name: "projects" })}>
+          {t("navProjects")}
+        </button>
+        <button className={view.name === "settings" ? "nav active" : "nav"} onClick={() => go({ name: "settings" })}>
+          {t("navSettings")}
+        </button>
+      </aside>
+      <main className="content">
+        {view.name === "projects" && (
+          <ProjectsScreen key={listKey} onNew={() => go({ name: "new" })} onOpen={(dir) => go({ name: "project", dir })} />
+        )}
+        {view.name === "new" && <NewProjectScreen onCancel={() => go({ name: "projects" })} onCreated={(dir) => go({ name: "project", dir })} />}
+        {view.name === "project" && <ProjectScreen key={view.dir} dir={view.dir} onBack={() => go({ name: "projects" })} />}
+        {view.name === "settings" && <SettingsScreen />}
+      </main>
+    </div>
+  );
+}

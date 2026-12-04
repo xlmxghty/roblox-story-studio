@@ -1,0 +1,96 @@
+export type Lang = "ru" | "en";
+export type VideoFormat = "16:9" | "9:16";
+export type ScriptSource = "paste" | "txt" | "docx";
+export type ImageMime = "image/png" | "image/jpeg" | "image/webp";
+export type ProjectStatus = "draft";
+
+export const SCHEMA_VERSION = 1;
+
+/** One immutable original image file. Never modified after import. */
+export interface CharacterImage {
+  /** Path relative to the project folder. */
+  file: string;
+  mime: ImageMime;
+  bytes: number;
+  sha256: string;
+  originalName: string;
+  addedAt: string;
+}
+
+export interface Character {
+  id: string;
+  name: string;
+  image: CharacterImage;
+  /** Earlier originals kept on disk after "replace image". */
+  previousImages: CharacterImage[];
+  /** Filled by the background-removal step (stage 4). Separate from the original. */
+  cutout: null;
+}
+
+export interface ScriptMeta {
+  source: ScriptSource;
+  originalName?: string;
+  /** Copy of the imported file, relative to the project folder. */
+  originalFile?: string;
+  textSha256: string;
+  charCount: number;
+  updatedAt: string;
+}
+
+export interface ProjectData {
+  schemaVersion: number;
+  id: string;
+  name: string;
+  language: Lang;
+  format: VideoFormat;
+  status: ProjectStatus;
+  createdAt: string;
+  updatedAt: string;
+  script: ScriptMeta;
+  characters: Character[];
+}
+
+export interface LoadedProject {
+  dir: string;
+  data: ProjectData;
+  scriptText: string;
+  /** True if project.json was damaged and restored from the backup copy. */
+  recovered: boolean;
+}
+
+export interface ProjectSummary {
+  dir: string;
+  id: string;
+  name: string;
+  language: Lang;
+  format: VideoFormat;
+  status: ProjectStatus;
+  updatedAt: string;
+  characterCount: number;
+  thumbnail?: string;
+  recovered: boolean;
+}
+
+export interface PickedFile {
+  name: string;
+  bytes: Uint8Array;
+}
+
+export class AppError extends Error {
+  constructor(
+    public code:
+      | "unsupported_image"
+      | "empty_file"
+      | "file_too_large"
+      | "docx_failed"
+      | "text_decode_failed"
+      | "project_corrupt"
+      | "project_newer_version"
+      | "project_not_found",
+    message: string,
+    public detail?: string,
+  ) {
+    super(message);
+    this.name = "AppError";
+  }
+}

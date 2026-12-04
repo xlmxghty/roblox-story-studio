@@ -1,0 +1,350 @@
+import { basename, join, readText, writeBytesAtomic, writeText, type FileSystem } from "./fs";
+import { sha256Hex } from "./hash";
+import { assertValidImage } from "./images";
+import { scriptExtension } from "./textImport";
+import {
+  AppError,
+  SCHEMA_VERSION,
+  type Character,
+  type CharacterImage,
+  type Lang,
+  type LoadedProject,
+  type PickedFile,
+  type ProjectData,
+  type ProjectSummary,
+  type ScriptSource,
+  type VideoFormat,
+} from "./types";
+
+const PROJECT_FILE = "project.json";
+const STORY_FILE = "script/story.txt";
+/** Folders created for every project. Later stages fill them; creating them now fixes the layout. */
+const SUBDIRS = [
+  "script",
+  "characters/originals",
+  "characters/cutouts",
+  "backgrounds",
+  "audio",
+  "subtitles",
+  "scenes",
+  "renders",
+  "cache",
+];
+
+export interface NewProjectInput {
+  name: string;
+  language: Lang;
+  format: VideoFormat;
+  scriptText: string;
+  scriptSource: ScriptSource;
+  /** The imported .txt/.docx, copied into the project untouched. */
+  scriptOriginal?: PickedFile;
+  characters: { name: string; file: PickedFile }[];
+}
+
+export interface RepoOptions {
+  now?: () => Date;
+  newId?: () => string;
+}
+
+export function slugify(name: string): string {
+  const s = name
+    .normalize("NFC")
+    .replace(/[^\p{L}\p{N}]+/gu, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 40);
+  return s.length > 0 ? s : "Project";
+}
+
+function isProjectData(x: unknown): x is ProjectData {
+  if (typeof x !== "object" || x === null) return false;
+  const o = x as Record<string, unknown>;
+  return (
+    typeof o.schemaVersion === "number" &&
+    typeof o.id === "string" &&
+    typeof o.name === "string" &&
+    (o.language === "ru" || o.language === "en") &&
+    (o.format === "16:9" || o.format === "9:16") &&
+    typeof o.createdAt === "string" &&
+    typeof o.updatedAt === "string" &&
+    typeof o.script === "object" &&
+    o.script !== null &&
+    Array.isArray(o.characters)
+  );
+}
+
+export class ProjectRepository {
+  private queues = new Map<string, Promise<unknown>>();
+  private now: () => Date;
+  private newId: () => string;
+
+  constructor(
+    private fs: FileSystem,
+    readonly root: string,
+    opts: RepoOptions = {},
+  ) {
+    this.now = opts.now ?? (() => new Date());
+    this.newId = opts.newId ?? (() => crypto.randomUUID());
+  }
+
+  private iso(): string {
+    return this.now().toISOString();
+  }
+
+  /** Serializes all writes to one project so autosave and edits never interleave. */
+  private enqueue<T>(dir: string, job: () => Promise<T>): Promise<T> {
+    const prev = this.queues.get(dir) ?? Promise.resolve();
+    const next = prev.then(job, job);
+    this.queues.set(
+      dir,
+      next.catch(() => undefined),
+    );
+    return next;
+  }
+
+  // ---------- reading ----------
+
+  async list(): Promise<ProjectSummary[]> {
+    if (!(await this.fs.exists(this.root))) return [];
+    const entries = await this.fs.list(this.root);
+    const out: ProjectSummary[] = [];
+    for (const e of entries) {
+      if (!e.isDirectory) continue;
+      const dir = join(this.root, e.name);
+      try {
+        const { data, recovered } = await this.readMeta(dir);
+        out.push({
+          dir,
+          id: data.id,
+          name: data.name,
+          language: data.language,
+          format: data.format,
+          status: data.status,
+          updatedAt: data.updatedAt,
+          characterCount: data.characters.length,
+          thumbnail: data.characters[0]?.image.file,
+          recovered,
+        });
+      } catch {
+        // Not a project folder (or unreadable): skip, never delete.
+      }
+    }
+    return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async load(dir: string): Promise<LoadedProject> {
+    const { data, recovered } = await this.readMeta(dir);
+    let scriptText = "";
+    const storyPath = join(dir, STORY_FILE);
+    if (await this.fs.exists(storyPath)) scriptText = await readText(this.fs, storyPath);
+    return { dir, data, scriptText, recovered };
+  }
+
+  async readBytes(dir: string, relative: string): Promise<Uint8Array> {
+    return this.fs.readBytes(join(dir, relative));
+  }
+
+  private async readMeta(dir: string): Promise<{ data: ProjectData; recovered: boolean }> {
+    const main = join(dir, PROJECT_FILE);
+    const bak = `${main}.bak`;
+    const mainExists = await this.fs.exists(main);
+    if (!mainExists && !(await this.fs.exists(bak))) {
+      throw new AppError("project_not_found", `No project in ${dir}`);
+    }
+    if (mainExists) {
+      try {
+        const parsed: unknown = JSON.parse(await readText(this.fs, main));
+        if (isProjectData(parsed)) return { data: this.checkVersion(parsed), recovered: false };
+      } catch (e) {
+        if (e instanceof AppError) throw e;
+      }
+    }
+    // project.json missing or damaged: restore from the previous good copy.
+    if (await this.fs.exists(bak)) {
+      const parsed: unknown = JSON.parse(await readText(this.fs, bak));
+      if (isProjectData(parsed)) {
+        const data = this.checkVersion(parsed);
+        if (mainExists) await this.fs.copy(main, `${main}.corrupt-${Date.now()}`);
+        await writeBytesAtomic(this.fs, main, await this.fs.readBytes(bak));
+        return { data, recovered: true };
+      }
+    }
+    throw new AppError("project_corrupt", `Project file is damaged: ${dir}`);
+  }
+
+  private checkVersion(data: ProjectData): ProjectData {
+    if (data.schemaVersion > SCHEMA_VERSION) {
+      throw new AppError("project_newer_version", "Project was created by a newer version of the app");
+    }
+    return data;
+  }
+
+  // ---------- writing ----------
+
+  private async writeMeta(dir: string, data: ProjectData): Promise<void> {
+    const main = join(dir, PROJECT_FILE);
+    if (await this.fs.exists(main)) {
+      // Keep the last good version as a backup before replacing it.
+      await this.fs.copy(main, `${main}.bak`);
+    }
+    await writeBytesAtomic(this.fs, main, new TextEncoder().encode(JSON.stringify(data, null, 2)));
+  }
+
+  private async importImage(
+    dir: string,
+    characterId: string,
+    file: PickedFile,
+  ): Promise<CharacterImage> {
+    const sniffed = assertValidImage(file.name, file.bytes);
+    const sha = await sha256Hex(file.bytes);
+    const rel = `characters/originals/${characterId}-${sha.slice(0, 8)}.${sniffed.ext}`;
+    const abs = join(dir, rel);
+    if (!(await this.fs.exists(abs))) await this.fs.writeBytes(abs, file.bytes);
+    return {
+      file: rel,
+      mime: sniffed.mime,
+      bytes: file.bytes.length,
+      sha256: sha,
+      originalName: basename(file.name),
+      addedAt: this.iso(),
+    };
+  }
+
+  async create(input: NewProjectInput): Promise<LoadedProject> {
+    const id = this.newId();
+    const dir = join(this.root, `${slugify(input.name)}_${id.slice(0, 8)}`);
+    // Validate everything before touching the disk.
+    for (const c of input.characters) assertValidImage(c.file.name, c.file.bytes);
+
+    await this.fs.mkdirp(dir);
+    for (const sub of SUBDIRS) await this.fs.mkdirp(join(dir, sub));
+
+    const ts = this.iso();
+    const text = input.scriptText;
+    let originalFile: string | undefined;
+    if (input.scriptOriginal) {
+      originalFile = `script/original.${scriptExtension(input.scriptOriginal.name)}`;
+      await this.fs.writeBytes(join(dir, originalFile), input.scriptOriginal.bytes);
+    }
+    await writeText(this.fs, join(dir, STORY_FILE), text);
+
+    const characters: Character[] = [];
+    for (const c of input.characters) {
+      const charId = this.newId();
+      characters.push({
+        id: charId,
+        name: c.name.trim(),
+        image: await this.importImage(dir, charId, c.file),
+        previousImages: [],
+        cutout: null,
+      });
+    }
+
+    const data: ProjectData = {
+      schemaVersion: SCHEMA_VERSION,
+      id,
+      name: input.name.trim(),
+      language: input.language,
+      format: input.format,
+      status: "draft",
+      createdAt: ts,
+      updatedAt: ts,
+      script: {
+        source: input.scriptSource,
+        originalName: input.scriptOriginal ? basename(input.scriptOriginal.name) : undefined,
+        originalFile,
+        textSha256: await sha256Hex(text),
+        charCount: [...text].length,
+        updatedAt: ts,
+      },
+      characters,
+    };
+    await this.enqueue(dir, () => this.writeMeta(dir, data));
+    return { dir, data, scriptText: text, recovered: false };
+  }
+
+  /** Read-modify-write of project.json inside the per-project queue. */
+  private update(dir: string, mutate: (d: ProjectData) => void | Promise<void>): Promise<ProjectData> {
+    return this.enqueue(dir, async () => {
+      const { data } = await this.readMeta(dir);
+      await mutate(data);
+      data.updatedAt = this.iso();
+      await this.writeMeta(dir, data);
+      return data;
+    });
+  }
+
+  saveScript(
+    dir: string,
+    text: string,
+    source?: { source: ScriptSource; original?: PickedFile },
+  ): Promise<ProjectData> {
+    return this.update(dir, async (d) => {
+      await writeBytesAtomic(this.fs, join(dir, STORY_FILE), new TextEncoder().encode(text));
+      d.script.textSha256 = await sha256Hex(text);
+      d.script.charCount = [...text].length;
+      d.script.updatedAt = this.iso();
+      if (source) {
+        d.script.source = source.source;
+        if (source.original) {
+          const rel = `script/original.${scriptExtension(source.original.name)}`;
+          // Keep an earlier imported original instead of overwriting it.
+          const target = (await this.fs.exists(join(dir, rel)))
+            ? `script/original-${Date.now()}.${scriptExtension(source.original.name)}`
+            : rel;
+          await this.fs.writeBytes(join(dir, target), source.original.bytes);
+          d.script.originalName = basename(source.original.name);
+          d.script.originalFile = target;
+        }
+      }
+    });
+  }
+
+  updateSettings(dir: string, patch: { name?: string; language?: Lang; format?: VideoFormat }): Promise<ProjectData> {
+    return this.update(dir, (d) => {
+      if (patch.name !== undefined && patch.name.trim().length > 0) d.name = patch.name.trim();
+      if (patch.language) d.language = patch.language;
+      if (patch.format) d.format = patch.format;
+    });
+  }
+
+  addCharacter(dir: string, name: string, file: PickedFile): Promise<ProjectData> {
+    return this.update(dir, async (d) => {
+      const id = this.newId();
+      d.characters.push({
+        id,
+        name: name.trim(),
+        image: await this.importImage(dir, id, file),
+        previousImages: [],
+        cutout: null,
+      });
+    });
+  }
+
+  renameCharacter(dir: string, characterId: string, name: string): Promise<ProjectData> {
+    return this.update(dir, (d) => {
+      const c = d.characters.find((x) => x.id === characterId);
+      if (c) c.name = name.trim();
+    });
+  }
+
+  /** The new image becomes active; the old original stays on disk and in previousImages. */
+  replaceCharacterImage(dir: string, characterId: string, file: PickedFile): Promise<ProjectData> {
+    return this.update(dir, async (d) => {
+      const c = d.characters.find((x) => x.id === characterId);
+      if (!c) return;
+      const img = await this.importImage(dir, characterId, file);
+      if (img.sha256 === c.image.sha256) return;
+      c.previousImages.push(c.image);
+      c.image = img;
+      c.cutout = null;
+    });
+  }
+
+  /** Removes the character from the project. Image files stay on disk (never deleted silently). */
+  removeCharacter(dir: string, characterId: string): Promise<ProjectData> {
+    return this.update(dir, (d) => {
+      d.characters = d.characters.filter((x) => x.id !== characterId);
+    });
+  }
+}
