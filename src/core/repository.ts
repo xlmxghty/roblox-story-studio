@@ -3,6 +3,7 @@ import { sha256Hex } from "./hash";
 import { assertValidImage } from "./images";
 import { scriptExtension } from "./textImport";
 import type { Analysis } from "./analysis/types";
+import type { StoryBibleState } from "./generator/types";
 import {
   AppError,
   SCHEMA_VERSION,
@@ -20,6 +21,7 @@ import {
 const PROJECT_FILE = "project.json";
 const STORY_FILE = "script/story.txt";
 const ANALYSIS_FILE = "script/analysis.json";
+const BIBLE_FILE = "script/story-bible.json";
 /** Folders created for every project. Later stages fill them; creating them now fixes the layout. */
 const SUBDIRS = [
   "script",
@@ -79,6 +81,12 @@ function isAnalysis(x: unknown): x is Analysis {
   if (typeof x !== "object" || x === null) return false;
   const o = x as Record<string, unknown>;
   return o.version === 1 && Array.isArray(o.characters) && Array.isArray(o.locations) && Array.isArray(o.lines) && typeof o.basedOnScriptSha256 === "string";
+}
+
+function isStoryBibleState(x: unknown): x is StoryBibleState {
+  if (typeof x !== "object" || x === null) return false;
+  const o = x as Record<string, unknown>;
+  return o.version === 1 && typeof o.bible === "object" && o.bible !== null && Array.isArray(o.completedScenes) && Array.isArray(o.rollingSummary);
 }
 
 export class ProjectRepository {
@@ -221,6 +229,75 @@ export class ProjectRepository {
       }
     }
     return null;
+  }
+
+  // ---------- AI story generation state & atomic snapshot ----------
+
+  saveStoryBible(dir: string, state: StoryBibleState): Promise<void> {
+    return this.enqueue(dir, async () => {
+      const abs = join(dir, BIBLE_FILE);
+      if (await this.fs.exists(abs)) await this.fs.copy(abs, `${abs}.bak`);
+      state.updatedAt = this.iso();
+      await writeBytesAtomic(this.fs, abs, new TextEncoder().encode(JSON.stringify(state, null, 2)));
+    });
+  }
+
+  async loadStoryBible(dir: string): Promise<StoryBibleState | null> {
+    const abs = join(dir, BIBLE_FILE);
+    for (const path of [abs, `${abs}.bak`]) {
+      if (!(await this.fs.exists(path))) continue;
+      try {
+        const parsed: unknown = JSON.parse(await readText(this.fs, path));
+        if (isStoryBibleState(parsed)) return parsed;
+      } catch {
+        /* try the backup */
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Atomically persists a generated story snapshot (script/story.txt, script/analysis.json,
+   * script/story-bible.json, and project.json) in one queued transaction so script.textSha256
+   * and analysis.basedOnScriptSha256 are always identical (no false stale banner).
+   */
+  saveGeneratedSnapshot(
+    dir: string,
+    scriptText: string,
+    analysis: Analysis,
+    state: StoryBibleState,
+    opts?: { preserveScriptSource?: boolean },
+  ): Promise<ProjectData> {
+    return this.update(dir, async (d) => {
+      const ts = this.iso();
+      const sha = await sha256Hex(scriptText);
+      await writeBytesAtomic(this.fs, join(dir, STORY_FILE), new TextEncoder().encode(scriptText));
+      if (!opts?.preserveScriptSource) d.script.source = "generated";
+      d.script.textSha256 = sha;
+      d.script.charCount = [...scriptText].length;
+      d.script.updatedAt = ts;
+
+      const analysisAbs = join(dir, ANALYSIS_FILE);
+      if (await this.fs.exists(analysisAbs)) await this.fs.copy(analysisAbs, `${analysisAbs}.bak`);
+      analysis.basedOnScriptSha256 = sha;
+      analysis.updatedAt = ts;
+      await writeBytesAtomic(this.fs, analysisAbs, new TextEncoder().encode(JSON.stringify(analysis, null, 2)));
+
+      const bibleAbs = join(dir, BIBLE_FILE);
+      if (await this.fs.exists(bibleAbs)) await this.fs.copy(bibleAbs, `${bibleAbs}.bak`);
+      state.updatedAt = ts;
+      await writeBytesAtomic(this.fs, bibleAbs, new TextEncoder().encode(JSON.stringify(state, null, 2)));
+
+      d.analysis = {
+        file: ANALYSIS_FILE,
+        method: analysis.method,
+        basedOnScriptSha256: sha,
+        updatedAt: ts,
+        lineCount: analysis.lines.length,
+        needsReviewCount: analysis.lines.filter((l) => l.needsReview).length,
+      };
+      d.status = "analyzed";
+    });
   }
 
   // ---------- writing ----------

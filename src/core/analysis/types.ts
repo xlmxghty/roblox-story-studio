@@ -3,7 +3,7 @@ import type { Lang } from "../types";
 export const EMOTIONS = ["neutral", "happy", "sad", "angry", "surprised", "scared", "excited", "thoughtful"] as const;
 export type Emotion = (typeof EMOTIONS)[number];
 
-export type AnalysisMethod = "rules-a" | "rules-b" | "gemini";
+export type AnalysisMethod = "rules-a" | "rules-b" | "gemini" | "gemini-generated";
 export type LineKind = "dialogue" | "narration";
 export type Transition = "cut" | "fade";
 export type Origin = "rule" | "ai" | "manual";

@@ -6,6 +6,7 @@ import { EMOTIONS, newId, type Analysis, type AnalysisLine, type Emotion, type R
 import type { ProjectData } from "../core/types";
 import type { Key } from "../i18n";
 import { useApp } from "./context";
+import { SceneAiControls, type PendingLineRewrite } from "./SceneAiControls";
 
 const EMOTION_KEY: Record<Emotion, Key> = {
   neutral: "emoNeutral", happy: "emoHappy", sad: "emoSad", angry: "emoAngry",
@@ -24,6 +25,7 @@ export function AnalysisTab(props: {
   data: ProjectData;
   flushScript: () => Promise<void>;
   onData: (d: ProjectData) => void;
+  onScriptText?: (text: string) => void;
 }) {
   const { repo, platform, t, err, confirm } = useApp();
   const { dir, data } = props;
@@ -36,6 +38,7 @@ export function AnalysisTab(props: {
   const [save, setSave] = useState<SaveState>("saved");
   const [filter, setFilter] = useState<Filter>("all");
   const [hasKey, setHasKey] = useState(false);
+  const [pendingLineAi, setPendingLineAi] = useState<PendingLineRewrite | null>(null);
 
   const ref = useRef<Analysis | null>(null);
   const dirty = useRef(false);
@@ -292,6 +295,24 @@ export function AnalysisTab(props: {
             ))}
           </ul>
 
+          <SceneAiControls
+            dir={dir}
+            data={data}
+            analysis={analysis}
+            scenes={scenes}
+            pendingLineRequest={pendingLineAi}
+            onClearLineRequest={() => setPendingLineAi(null)}
+            onApplied={(res, updatedProject) => {
+              window.clearTimeout(timer.current);
+              dirty.current = false;
+              ref.current = res.analysis;
+              setAnalysis(res.analysis);
+              setSave("saved");
+              props.onData(updatedProject);
+              props.onScriptText?.(res.scriptText);
+            }}
+          />
+
           <div className="row between">
             <h2 className="h2">{t("sectionLines")}</h2>
             <div className="seg" role="radiogroup" aria-label={t("sectionLines")}>
@@ -304,7 +325,7 @@ export function AnalysisTab(props: {
           </div>
           <div className="lines">
             {shown.map((l) => (
-              <LineRow key={l.id} l={l} a={analysis} edit={edit} />
+              <LineRow key={l.id} l={l} a={analysis} edit={edit} onRewriteAi={(lineId, instr) => setPendingLineAi({ lineId, instruction: instr })} />
             ))}
           </div>
         </>
@@ -313,9 +334,16 @@ export function AnalysisTab(props: {
   );
 }
 
-function LineRow(props: { l: AnalysisLine; a: Analysis; edit: (fn: (a: Analysis) => void) => void }) {
+function LineRow(props: {
+  l: AnalysisLine;
+  a: Analysis;
+  edit: (fn: (a: Analysis) => void) => void;
+  onRewriteAi: (lineId: string, instruction: string) => void;
+}) {
   const { t } = useApp();
-  const { l, a, edit } = props;
+  const { l, a, edit, onRewriteAi } = props;
+  const [aiOpen, setAiOpen] = useState(false);
+  const [aiInstr, setAiInstr] = useState("");
   const upd = (fn: (x: AnalysisLine) => void) => edit((an) => void fn(an.lines.find((x) => x.id === l.id)!));
   const checked = (x: AnalysisLine) => {
     x.needsReview = false;
@@ -403,10 +431,34 @@ function LineRow(props: { l: AnalysisLine; a: Analysis; edit: (fn: (a: Analysis)
         >
           + {t("addLineAfter")}
         </button>
+        <button className="btn" onClick={() => setAiOpen((v) => !v)}>
+          {t("aiEditLine")}
+        </button>
         <button className="btn" onClick={() => edit((an) => void (an.lines = an.lines.filter((x) => x.id !== l.id)))}>
           {t("deleteItem")}
         </button>
       </div>
+      {aiOpen && (
+        <div className="row wrap">
+          <input
+            style={{ flex: 1 }}
+            value={aiInstr}
+            placeholder={t("aiInstructionPlaceholder")}
+            aria-label={t("aiInstructionLabel")}
+            onChange={(e) => setAiInstr(e.target.value)}
+          />
+          <button
+            className="btn primary"
+            onClick={() => {
+              onRewriteAi(l.id, aiInstr);
+              setAiOpen(false);
+              setAiInstr("");
+            }}
+          >
+            {t("aiRewriteLineBtn")}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

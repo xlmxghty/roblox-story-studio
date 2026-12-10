@@ -63,7 +63,13 @@ const CODES: GeminiErrorCode[] = ["no_key", "network", "auth", "quota", "bad_req
 const tauriGemini: GeminiTransport = {
   async generate(req) {
     try {
-      return await invoke<string>("gemini_generate", { model: req.model, system: req.system, prompt: req.prompt, schema: req.schema });
+      return await invoke<string>("gemini_generate", {
+        model: req.model,
+        system: req.system,
+        prompt: req.prompt,
+        schema: req.schema,
+        temperature: req.temperature,
+      });
     } catch (e) {
       const o = (typeof e === "object" && e !== null ? e : {}) as { code?: string; message?: string; status?: number };
       const code = CODES.includes(o.code as GeminiErrorCode) ? (o.code as GeminiErrorCode) : "unknown";

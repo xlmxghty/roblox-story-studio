@@ -41,6 +41,8 @@ export interface GeminiRequest {
   system: string;
   prompt: string;
   schema: Record<string, unknown>;
+  /** Optional sampling temperature. Defaults to 0.2 on the Rust side when omitted. */
+  temperature?: number;
 }
 
 /** The real implementation lives in Rust (the API key never reaches the web view). */

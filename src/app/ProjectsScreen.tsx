@@ -30,7 +30,7 @@ function Card({ p, onOpen }: { p: ProjectSummary; onOpen: () => void }) {
   );
 }
 
-export function ProjectsScreen(props: { onNew: () => void; onOpen: (dir: string) => void }) {
+export function ProjectsScreen(props: { onNew: () => void; onGenerate: () => void; onOpen: (dir: string) => void }) {
   const { repo, t, err } = useApp();
   const [items, setItems] = useState<ProjectSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -50,9 +50,14 @@ export function ProjectsScreen(props: { onNew: () => void; onOpen: (dir: string)
     <section>
       <header className="screen-head">
         <h1>{t("projectsTitle")}</h1>
-        <button className="btn primary" onClick={props.onNew}>
-          + {t("newProject")}
-        </button>
+        <div className="row">
+          <button className="btn" onClick={props.onGenerate}>
+            {t("createWithAi")}
+          </button>
+          <button className="btn primary" onClick={props.onNew}>
+            + {t("newProject")}
+          </button>
+        </div>
       </header>
       {error && <p className="error">{error}</p>}
       {!items && !error && <p className="muted">{t("loadingProjects")}</p>}
@@ -60,9 +65,14 @@ export function ProjectsScreen(props: { onNew: () => void; onOpen: (dir: string)
         <div className="empty">
           <h2>{t("projectsEmptyTitle")}</h2>
           <p className="muted">{t("projectsEmptyText")}</p>
-          <button className="btn primary" onClick={props.onNew}>
-            + {t("newProject")}
-          </button>
+          <div className="row" style={{ justifyContent: "center" }}>
+            <button className="btn" onClick={props.onGenerate}>
+              {t("createWithAi")}
+            </button>
+            <button className="btn primary" onClick={props.onNew}>
+              + {t("newProject")}
+            </button>
+          </div>
         </div>
       )}
       {items && items.length > 0 && (

@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { AnalysisCancelled, DEFAULT_GEMINI_MODEL } from "../core/analysis/gemini";
+import { generateStoryScript } from "../core/generator/engine";
+import type { StoryBibleState } from "../core/generator/types";
 import { assertValidImage } from "../core/images";
 import { join } from "../core/fs";
 import { importScriptFile } from "../core/textImport";
@@ -54,7 +57,7 @@ function CharacterCard(props: {
   );
 }
 
-export function ProjectScreen(props: { dir: string; onBack: () => void }) {
+export function ProjectScreen(props: { dir: string; onBack: () => void; onOpenSettings?: () => void }) {
   const { repo, platform, t, err, confirm } = useApp();
   const { dir } = props;
   const [project, setProject] = useState<LoadedProject | null>(null);
@@ -64,26 +67,39 @@ export function ProjectScreen(props: { dir: string; onBack: () => void }) {
   const [save, setSave] = useState<SaveState>("saved");
   const [message, setMessage] = useState<string | null>(null);
   const [title, setTitle] = useState("");
+  const [bibleState, setBibleState] = useState<StoryBibleState | null>(null);
+  const [bibleCorrupt, setBibleCorrupt] = useState(false);
+  const [resuming, setResuming] = useState(false);
+  const [resumeError, setResumeError] = useState<string | null>(null);
+  const [resumeNeedsKey, setResumeNeedsKey] = useState(false);
+  const [analysisRev, setAnalysisRev] = useState(0);
 
   const pending = useRef<string | null>(null);
   const timer = useRef<number | undefined>(undefined);
+  const resumeAbort = useRef<AbortController | null>(null);
 
   useEffect(() => {
     let alive = true;
-    repo
-      .load(dir)
-      .then((p) => {
+    Promise.all([
+      repo.load(dir),
+      repo.loadStoryBible(dir),
+      platform.fs.exists(join(dir, "script/story-bible.json")).catch(() => false),
+    ])
+      .then(([p, bState, bibleExists]) => {
         if (!alive) return;
         setProject(p);
         setData(p.data);
         setText(p.scriptText);
         setTitle(p.data.name);
+        setBibleState(bState);
+        setBibleCorrupt(bibleExists && bState === null);
       })
       .catch((e) => alive && setMessage(err(e)));
     return () => {
       alive = false;
+      resumeAbort.current?.abort();
     };
-  }, [repo, dir, err]);
+  }, [repo, platform, dir, err]);
 
   const flush = useCallback(async () => {
     window.clearTimeout(timer.current);
@@ -171,7 +187,67 @@ export function ProjectScreen(props: { dir: string; onBack: () => void }) {
     await guard(async () => setData(await repo.removeCharacter(dir, c.id)));
   }
 
+  async function resumeGeneration() {
+    if (!bibleState || !data) return;
+    setResumeError(null);
+    setResumeNeedsKey(false);
+    await flush();
+
+    const hasKey = await platform.secrets.has("gemini_api_key").catch(() => false);
+    if (!hasKey) {
+      setResumeNeedsKey(true);
+      setResumeError(t("genNoKeyNotice"));
+      return;
+    }
+
+    const loaded = await repo.load(dir);
+    const existingAnalysis = await repo.loadAnalysis(dir);
+    const hasCompleted = bibleState.completedScenes.length > 0;
+    if (hasCompleted && !existingAnalysis) {
+      setResumeError(t("genResumeMissingAnalysis"));
+      return;
+    }
+    if (hasCompleted && existingAnalysis && existingAnalysis.basedOnScriptSha256 !== loaded.data.script.textSha256) {
+      setResumeError(t("genResumeMismatch"));
+      return;
+    }
+
+    const ctrl = new AbortController();
+    resumeAbort.current = ctrl;
+    setResuming(true);
+    try {
+      const model = platform.settings.get("geminiModel")?.trim() || bibleState.model || DEFAULT_GEMINI_MODEL;
+      await generateStoryScript({
+        bible: bibleState.bible,
+        transport: platform.gemini,
+        model,
+        signal: ctrl.signal,
+        resumeFrom: hasCompleted && existingAnalysis ? { analysis: existingAnalysis, state: bibleState } : undefined,
+        onBatchComplete: async (snap) => {
+          const updated = await repo.saveGeneratedSnapshot(dir, snap.scriptText, snap.analysis, snap.state);
+          setData(updated);
+          setText(snap.scriptText);
+          setBibleState(snap.state);
+          setAnalysisRev((r) => r + 1);
+        },
+        onInterrupted: async (snap) => {
+          const updated = await repo.saveGeneratedSnapshot(dir, snap.scriptText, snap.analysis, snap.state);
+          setData(updated);
+          setText(snap.scriptText);
+          setBibleState(snap.state);
+          setAnalysisRev((r) => r + 1);
+        },
+      });
+    } catch (e) {
+      if (!(e instanceof AnalysisCancelled)) setResumeError(err(e));
+    } finally {
+      setResuming(false);
+      resumeAbort.current = null;
+    }
+  }
+
   async function back() {
+    resumeAbort.current?.abort();
     await flush();
     props.onBack();
   }
@@ -226,6 +302,41 @@ export function ProjectScreen(props: { dir: string; onBack: () => void }) {
       </div>
 
       {project.recovered && <p className="notice">{t("recoveredNotice")}</p>}
+      {bibleCorrupt && <p className="notice" role="alert">{t("genResumeCorrupt")}</p>}
+      {bibleState &&
+        (bibleState.status === "in_progress" || bibleState.status === "failed" || bibleState.status === "cancelled") &&
+        bibleState.completedScenes.length < bibleState.bible.scenes.length && (
+          <div className="notice resume-banner" role="status">
+            <span>
+              {resuming
+                ? t("genResumeRunning", { done: bibleState.completedScenes.length, total: bibleState.bible.scenes.length })
+                : t("genResumeBanner", { done: bibleState.completedScenes.length, total: bibleState.bible.scenes.length })}
+            </span>
+            <div className="row">
+              {resuming ? (
+                <button className="btn" onClick={() => resumeAbort.current?.abort()}>
+                  {t("genStop")}
+                </button>
+              ) : (
+                <button className="btn primary" onClick={() => void resumeGeneration()}>
+                  {t("genContinue")}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      {resumeError && (
+        <div className="row between">
+          <p className="error" role="alert">
+            {resumeError}
+          </p>
+          {resumeNeedsKey && props.onOpenSettings && (
+            <button className="btn primary" onClick={props.onOpenSettings}>
+              {t("genOpenSettings")}
+            </button>
+          )}
+        </div>
+      )}
       {message && <p className="error" role="alert">{message}</p>}
 
       <nav className="tabs" role="tablist">
@@ -252,7 +363,9 @@ export function ProjectScreen(props: { dir: string; onBack: () => void }) {
         </div>
       )}
 
-      {tab === "analysis" && <AnalysisTab dir={dir} data={data} flushScript={flush} onData={setData} />}
+      {tab === "analysis" && (
+        <AnalysisTab key={analysisRev} dir={dir} data={data} flushScript={flush} onData={setData} onScriptText={setText} />
+      )}
 
       {tab === "characters" && (
         <div>

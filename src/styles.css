@@ -80,3 +80,7 @@ select { font: inherit; color: var(--text); background: var(--panel); border: 1p
 .line.muted-line { opacity: .65; }
 .review-note { color: var(--warn); font-size: 13px; }
 details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+.progress-bar { width: 100%; height: 8px; background: var(--side); border-radius: 99px; overflow: hidden; margin: 8px 0; }
+.progress-fill { height: 100%; background: var(--accent); transition: width .2s ease; }
+.bible-card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-bottom: 10px; display: flex; flex-direction: column; gap: 8px; }
+.resume-banner { display: flex; gap: 12px; align-items: center; justify-content: space-between; margin-bottom: 14px; }

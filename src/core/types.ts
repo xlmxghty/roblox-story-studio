@@ -1,6 +1,6 @@
 export type Lang = "ru" | "en";
 export type VideoFormat = "16:9" | "9:16";
-export type ScriptSource = "paste" | "txt" | "docx";
+export type ScriptSource = "paste" | "txt" | "docx" | "generated";
 export type ImageMime = "image/png" | "image/jpeg" | "image/webp";
 export type ProjectStatus = "draft" | "analyzed";
 

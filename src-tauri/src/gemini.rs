@@ -27,11 +27,11 @@ fn short(s: &str) -> String {
 
 /// Two request shapes: the documented `responseFormat` one first, the older
 /// `responseMimeType` + `responseJsonSchema` one as a fallback if the API rejects the first.
-fn body(system: &str, prompt: &str, schema: &Value, legacy: bool) -> Value {
+fn body(system: &str, prompt: &str, schema: &Value, temperature: f32, legacy: bool) -> Value {
     let generation = if legacy {
-        json!({ "temperature": 0.2, "responseMimeType": "application/json", "responseJsonSchema": schema })
+        json!({ "temperature": temperature, "responseMimeType": "application/json", "responseJsonSchema": schema })
     } else {
-        json!({ "temperature": 0.2, "responseFormat": { "text": { "mimeType": "APPLICATION_JSON", "schema": schema } } })
+        json!({ "temperature": temperature, "responseFormat": { "text": { "mimeType": "APPLICATION_JSON", "schema": schema } } })
     };
     json!({
         "systemInstruction": { "parts": [{ "text": system }] },
@@ -45,10 +45,17 @@ fn api_message(v: &Value) -> String {
 }
 
 #[tauri::command]
-pub async fn gemini_generate(model: String, system: String, prompt: String, schema: Value) -> Result<String, GeminiError> {
+pub async fn gemini_generate(
+    model: String,
+    system: String,
+    prompt: String,
+    schema: Value,
+    temperature: Option<f32>,
+) -> Result<String, GeminiError> {
     if !valid_model(&model) {
         return Err(fail("bad_request", "Invalid model name", None));
     }
+    let temp = temperature.unwrap_or(0.2).clamp(0.0, 2.0);
     let key = secrets::read("gemini_api_key")
         .map_err(|e| fail("unknown", format!("Keychain error: {e}"), None))?
         .ok_or_else(|| fail("no_key", "No Gemini API key saved", None))?;
@@ -64,7 +71,7 @@ pub async fn gemini_generate(model: String, system: String, prompt: String, sche
         let resp = client
             .post(&url)
             .header("x-goog-api-key", &key)
-            .json(&body(&system, &prompt, &schema, legacy))
+            .json(&body(&system, &prompt, &schema, temp, legacy))
             .send()
             .await
             .map_err(|e| fail("network", if e.is_timeout() { "The request timed out" } else { "Could not reach the Gemini API" }, None))?;

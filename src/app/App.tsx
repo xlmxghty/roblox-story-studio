@@ -1,11 +1,17 @@
 import { useState } from "react";
 import { useApp } from "./context";
+import { GenerateStoryScreen } from "./GenerateStoryScreen";
 import { NewProjectScreen } from "./NewProjectScreen";
 import { ProjectScreen } from "./ProjectScreen";
 import { ProjectsScreen } from "./ProjectsScreen";
 import { SettingsScreen } from "./SettingsScreen";
 
-type View = { name: "projects" } | { name: "new" } | { name: "settings" } | { name: "project"; dir: string };
+type View =
+  | { name: "projects" }
+  | { name: "new" }
+  | { name: "generate" }
+  | { name: "settings" }
+  | { name: "project"; dir: string };
 
 export function App() {
   const { t } = useApp();
@@ -15,7 +21,7 @@ export function App() {
     setListKey((k) => k + 1);
     setView(v);
   };
-  const inProjects = view.name === "projects" || view.name === "new" || view.name === "project";
+  const inProjects = view.name === "projects" || view.name === "new" || view.name === "generate" || view.name === "project";
 
   return (
     <div className="shell">
@@ -30,10 +36,29 @@ export function App() {
       </aside>
       <main className="content">
         {view.name === "projects" && (
-          <ProjectsScreen key={listKey} onNew={() => go({ name: "new" })} onOpen={(dir) => go({ name: "project", dir })} />
+          <ProjectsScreen
+            key={listKey}
+            onNew={() => go({ name: "new" })}
+            onGenerate={() => go({ name: "generate" })}
+            onOpen={(dir) => go({ name: "project", dir })}
+          />
         )}
         {view.name === "new" && <NewProjectScreen onCancel={() => go({ name: "projects" })} onCreated={(dir) => go({ name: "project", dir })} />}
-        {view.name === "project" && <ProjectScreen key={view.dir} dir={view.dir} onBack={() => go({ name: "projects" })} />}
+        {view.name === "generate" && (
+          <GenerateStoryScreen
+            onCancel={() => go({ name: "projects" })}
+            onOpenSettings={() => go({ name: "settings" })}
+            onCreated={(dir) => go({ name: "project", dir })}
+          />
+        )}
+        {view.name === "project" && (
+          <ProjectScreen
+            key={view.dir}
+            dir={view.dir}
+            onBack={() => go({ name: "projects" })}
+            onOpenSettings={() => go({ name: "settings" })}
+          />
+        )}
         {view.name === "settings" && <SettingsScreen />}
       </main>
     </div>

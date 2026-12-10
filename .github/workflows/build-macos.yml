@@ -30,14 +30,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macos-14 and macos-13 runner images are retired; macos-15 (Apple Silicon)
-          # and macos-15-intel (Intel) are the supported labels.
+          # Apple Silicon (ARM64) only.
           - runner: macos-15
             target: aarch64-apple-darwin
             arch: arm64
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-            arch: x86_64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
