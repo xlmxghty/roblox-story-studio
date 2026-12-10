@@ -86,7 +86,7 @@ describe("UI: Stage C AI scene & line editing", () => {
 
     mount(p, "ru");
     await user.click(await screen.findByRole("button", { name: "Школьный ключ" }));
-    await user.click(screen.getByRole("tab", { name: "Анализ" }));
+    await user.click(await screen.findByRole("tab", { name: "Анализ" }));
 
     // Edit first AI line directly in the textarea (AnalysisTab keeps origin === "ai"!).
     const lineTextareas = await screen.findAllByLabelText("Реплики", { selector: "textarea" });
@@ -149,7 +149,7 @@ describe("UI: Stage C AI scene & line editing", () => {
 
     mount(p, "ru");
     await user.click(await screen.findByRole("button", { name: "Школьный ключ" }));
-    await user.click(screen.getByRole("tab", { name: "Анализ" }));
+    await user.click(await screen.findByRole("tab", { name: "Анализ" }));
 
     // Single line rewrite on line #3 ("Мы успели!").
     const lineAiButtons = await screen.findAllByRole("button", { name: "Переписать с AI" });

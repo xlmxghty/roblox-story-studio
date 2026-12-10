@@ -50,6 +50,7 @@ export function SceneAiControls(props: {
   const [addScenes, setAddScenes] = useState(2);
   const [instruction, setInstruction] = useState("");
   const [bibleState, setBibleState] = useState<StoryBibleState | null>(null);
+  const [bibleLoaded, setBibleLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -59,15 +60,32 @@ export function SceneAiControls(props: {
 
   useEffect(() => {
     let alive = true;
+    setBibleLoaded(false);
     repo
       .loadStoryBible(dir)
-      .then((s) => alive && setBibleState(s))
-      .catch(() => alive && setBibleState(null));
+      .then((s) => {
+        if (!alive) return;
+        setBibleState(s);
+        setBibleLoaded(true);
+      })
+      .catch(() => {
+        if (!alive) return;
+        setBibleState(null);
+        setBibleLoaded(true);
+      });
     return () => {
       alive = false;
       abortRef.current?.abort();
     };
   }, [repo, dir]);
+
+  async function ensureBibleState(): Promise<StoryBibleState | null> {
+    if (bibleLoaded) return bibleState;
+    const loaded = await repo.loadStoryBible(dir).catch(() => null);
+    setBibleState(loaded);
+    setBibleLoaded(true);
+    return loaded;
+  }
 
   useEffect(() => {
     if (sceneIndex >= scenes.length) setSceneIndex(Math.max(0, scenes.length - 1));
@@ -79,12 +97,15 @@ export function SceneAiControls(props: {
     if (!pendingLineRequest) return;
     const req = pendingLineRequest;
     onClearLineRequest();
-    const inspection = inspectLineForEdits(analysis, req.lineId, bibleState);
-    if (inspection.requiresConfirmation) {
-      setConflict({ kind: "line", inspection, lineId: req.lineId, instruction: req.instruction });
-    } else {
-      void executeLineRewrite(req.lineId, req.instruction, false);
-    }
+    void (async () => {
+      const currentBible = await ensureBibleState();
+      const inspection = inspectLineForEdits(analysis, req.lineId, currentBible);
+      if (inspection.requiresConfirmation) {
+        setConflict({ kind: "line", inspection, lineId: req.lineId, instruction: req.instruction });
+      } else {
+        await executeLineRewrite(req.lineId, req.instruction, false, currentBible);
+      }
+    })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingLineRequest]);
 
@@ -125,13 +146,14 @@ export function SceneAiControls(props: {
     }
   }
 
-  async function executeSceneRewrite(mode?: RewriteConflictMode, customInstruction?: string) {
+  async function executeSceneRewrite(mode?: RewriteConflictMode, customInstruction?: string, stateOverride?: StoryBibleState | null) {
+    const currentBible = stateOverride !== undefined ? stateOverride : await ensureBibleState();
     await runGuarded((signal) =>
       regenerateScene({
         analysis,
         sceneIndex,
         instruction: customInstruction ?? instruction,
-        bibleState,
+        bibleState: currentBible,
         confirmMode: mode,
         transport: platform.gemini,
         model,
@@ -140,13 +162,14 @@ export function SceneAiControls(props: {
     );
   }
 
-  async function executeEndingRewrite(mode?: RewriteConflictMode, customInstruction?: string) {
+  async function executeEndingRewrite(mode?: RewriteConflictMode, customInstruction?: string, stateOverride?: StoryBibleState | null) {
+    const currentBible = stateOverride !== undefined ? stateOverride : await ensureBibleState();
     await runGuarded((signal) =>
       rewriteEnding({
         analysis,
         fromSceneIndex: endingFrom,
         instruction: customInstruction ?? instruction,
-        bibleState,
+        bibleState: currentBible,
         confirmMode: mode,
         transport: platform.gemini,
         model,
@@ -155,13 +178,14 @@ export function SceneAiControls(props: {
     );
   }
 
-  async function executeLineRewrite(lineId: string, lineInstruction: string, confirmReplace: boolean) {
+  async function executeLineRewrite(lineId: string, lineInstruction: string, confirmReplace: boolean, stateOverride?: StoryBibleState | null) {
+    const currentBible = stateOverride !== undefined ? stateOverride : await ensureBibleState();
     await runGuarded((signal) =>
       regenerateLine({
         analysis,
         lineId,
         instruction: lineInstruction,
-        bibleState,
+        bibleState: currentBible,
         confirmReplace,
         transport: platform.gemini,
         model,
@@ -170,18 +194,20 @@ export function SceneAiControls(props: {
     );
   }
 
-  function onRunPrimary() {
+  async function onRunPrimary() {
     setConflict(null);
     setErrorMsg(null);
     setStatusMsg(null);
 
+    const currentBible = await ensureBibleState();
+
     if (action === "continue") {
-      void runGuarded((signal) =>
+      await runGuarded((signal) =>
         continueStory({
           analysis,
           sceneCount: addScenes,
           instruction,
-          bibleState,
+          bibleState: currentBible,
           transport: platform.gemini,
           model,
           signal,
@@ -192,23 +218,23 @@ export function SceneAiControls(props: {
 
     if (action === "scene") {
       if (scenes.length === 0) return;
-      const { inspection } = inspectSceneForEdits(analysis, sceneIndex, bibleState);
+      const { inspection } = inspectSceneForEdits(analysis, sceneIndex, currentBible);
       if (inspection.requiresConfirmation) {
         setConflict({ kind: "scene", inspection, instruction });
         return;
       }
-      void executeSceneRewrite("replace_all");
+      await executeSceneRewrite("replace_all", undefined, currentBible);
       return;
     }
 
     if (action === "ending") {
       if (scenes.length === 0) return;
-      const { inspection } = inspectEndingForEdits(analysis, endingFrom, bibleState);
+      const { inspection } = inspectEndingForEdits(analysis, endingFrom, currentBible);
       if (inspection.requiresConfirmation) {
         setConflict({ kind: "ending", inspection, instruction });
         return;
       }
-      void executeEndingRewrite("replace_all");
+      await executeEndingRewrite("replace_all", undefined, currentBible);
     }
   }
 
@@ -345,7 +371,7 @@ export function SceneAiControls(props: {
           <button
             className="btn primary"
             disabled={(action === "scene" || action === "ending") && scenes.length === 0}
-            onClick={onRunPrimary}
+            onClick={() => void onRunPrimary()}
           >
             {action === "scene"
               ? t("aiEditScene")
