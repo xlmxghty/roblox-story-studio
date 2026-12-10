@@ -3,6 +3,7 @@ import { sha256Hex } from "./hash";
 import { assertValidImage } from "./images";
 import { scriptExtension } from "./textImport";
 import type { Analysis } from "./analysis/types";
+import type { AudioManifest } from "./audio/types";
 import type { StoryBibleState } from "./generator/types";
 import {
   AppError,
@@ -22,6 +23,8 @@ const PROJECT_FILE = "project.json";
 const STORY_FILE = "script/story.txt";
 const ANALYSIS_FILE = "script/analysis.json";
 const BIBLE_FILE = "script/story-bible.json";
+const AUDIO_MANIFEST_FILE = "audio/manifest.json";
+const AUDIO_LINES_DIR = "audio/lines";
 /** Folders created for every project. Later stages fill them; creating them now fixes the layout. */
 const SUBDIRS = [
   "script",
@@ -87,6 +90,21 @@ function isStoryBibleState(x: unknown): x is StoryBibleState {
   if (typeof x !== "object" || x === null) return false;
   const o = x as Record<string, unknown>;
   return o.version === 1 && typeof o.bible === "object" && o.bible !== null && Array.isArray(o.completedScenes) && Array.isArray(o.rollingSummary);
+}
+
+function isAudioManifest(x: unknown): x is AudioManifest {
+  if (typeof x !== "object" || x === null) return false;
+  const o = x as Record<string, unknown>;
+  return (
+    o.version === 1 &&
+    typeof o.model === "string" &&
+    typeof o.characterVoices === "object" &&
+    o.characterVoices !== null &&
+    typeof o.lines === "object" &&
+    o.lines !== null &&
+    typeof o.timing === "object" &&
+    o.timing !== null
+  );
 }
 
 export class ProjectRepository {
@@ -297,6 +315,44 @@ export class ProjectRepository {
         needsReviewCount: analysis.lines.filter((l) => l.needsReview).length,
       };
       d.status = "analyzed";
+    });
+  }
+
+  // ---------- TTS audio manifest & per-line WAV storage ----------
+
+  saveAudioManifest(dir: string, manifest: AudioManifest): Promise<void> {
+    return this.enqueue(dir, async () => {
+      await this.fs.mkdirp(join(dir, "audio"));
+      const abs = join(dir, AUDIO_MANIFEST_FILE);
+      if (await this.fs.exists(abs)) await this.fs.copy(abs, `${abs}.bak`);
+      manifest.updatedAt = this.iso();
+      await writeBytesAtomic(this.fs, abs, new TextEncoder().encode(JSON.stringify(manifest, null, 2)));
+    });
+  }
+
+  async loadAudioManifest(dir: string): Promise<AudioManifest | null> {
+    const abs = join(dir, AUDIO_MANIFEST_FILE);
+    for (const path of [abs, `${abs}.bak`]) {
+      if (!(await this.fs.exists(path))) continue;
+      try {
+        const parsed: unknown = JSON.parse(await readText(this.fs, path));
+        if (isAudioManifest(parsed)) return parsed;
+      } catch {
+        /* try the backup */
+      }
+    }
+    return null;
+  }
+
+  /** Atomically writes a single synthesized WAV file under `audio/lines/` and updates `audio/manifest.json`. */
+  saveLineAudio(dir: string, relativeWavPath: string, wavBytes: Uint8Array, manifest: AudioManifest): Promise<void> {
+    return this.enqueue(dir, async () => {
+      await this.fs.mkdirp(join(dir, AUDIO_LINES_DIR));
+      await writeBytesAtomic(this.fs, join(dir, relativeWavPath), wavBytes);
+      const abs = join(dir, AUDIO_MANIFEST_FILE);
+      if (await this.fs.exists(abs)) await this.fs.copy(abs, `${abs}.bak`);
+      manifest.updatedAt = this.iso();
+      await writeBytesAtomic(this.fs, abs, new TextEncoder().encode(JSON.stringify(manifest, null, 2)));
     });
   }
 

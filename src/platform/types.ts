@@ -1,5 +1,6 @@
 import type { FileSystem } from "../core/fs";
 import type { GeminiTransport } from "../core/analysis/gemini";
+import type { TtsTransport } from "../core/audio/types";
 import type { PickedFile } from "../core/types";
 
 export type PickKind = "script" | "images";
@@ -29,4 +30,5 @@ export interface Platform {
   secrets: Secrets;
   settings: AppSettings;
   gemini: GeminiTransport;
+  tts: TtsTransport;
 }

@@ -1,6 +1,6 @@
 import { AppError, type Lang } from "../core/types";
-import { GeminiError, InvalidAiResponse } from "../core/analysis/gemini";
-import { AnalysisCancelled } from "../core/analysis/gemini";
+import { AnalysisCancelled, GeminiError, InvalidAiResponse } from "../core/analysis/gemini";
+import { TtsCancelled, TtsError, TtsSpeakerMissingError } from "../core/audio/types";
 import { en, type Dict } from "./en";
 import { ru } from "./ru";
 
@@ -24,7 +24,7 @@ export function detectUiLanguage(navigatorLang: string | undefined): Lang {
   return navigatorLang?.toLowerCase().startsWith("ru") ? "ru" : "en";
 }
 
-function describeGemini(e: GeminiError, t: Translate): string {
+function describeGemini(e: GeminiError | TtsError, t: Translate): string {
   const msg = e.message;
   switch (e.code) {
     case "no_key": return t("errGeminiNoKey");
@@ -40,9 +40,12 @@ function describeGemini(e: GeminiError, t: Translate): string {
 }
 
 export function describeError(e: unknown, t: Translate): string {
-  if (e instanceof GeminiError) return describeGemini(e, t);
+  if (e instanceof GeminiError || e instanceof TtsError) return describeGemini(e, t);
+  if (e instanceof TtsSpeakerMissingError) {
+    return e.reason === "no_speaker" ? t("audioErrNoSpeaker") : t("audioErrNoVoice");
+  }
   if (e instanceof InvalidAiResponse) return t("errAiInvalid");
-  if (e instanceof AnalysisCancelled) return t("cancelled");
+  if (e instanceof AnalysisCancelled || e instanceof TtsCancelled) return t("cancelled");
   if (e instanceof AppError) {
     const name = e.detail ?? "";
     switch (e.code) {

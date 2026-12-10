@@ -12,6 +12,7 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { documentDir } from "@tauri-apps/api/path";
 import { invoke } from "@tauri-apps/api/core";
 import { GeminiError, type GeminiErrorCode, type GeminiTransport } from "../core/analysis/gemini";
+import { TtsError, type TtsTransport } from "../core/audio/types";
 import { basename, join, type DirEntry, type FileSystem } from "../core/fs";
 import type { PickedFile } from "../core/types";
 import type { AppSettings, PickKind, Platform, Secrets } from "./types";
@@ -78,6 +79,25 @@ const tauriGemini: GeminiTransport = {
   },
 };
 
+const tauriTts: TtsTransport = {
+  async synthesize(req) {
+    try {
+      const raw = await invoke<number[]>("gemini_tts", {
+        model: req.model,
+        text: req.text,
+        voice: req.voice,
+        style: req.style,
+        sampleRate: req.sampleRate,
+      });
+      return new Uint8Array(raw);
+    } catch (e) {
+      const o = (typeof e === "object" && e !== null ? e : {}) as { code?: string; message?: string; status?: number };
+      const code = CODES.includes(o.code as GeminiErrorCode) ? (o.code as GeminiErrorCode) : "unknown";
+      throw new TtsError(code, o.message ?? String(e), o.status);
+    }
+  },
+};
+
 export async function createTauriPlatform(): Promise<Platform> {
   const projectsRoot = join(await documentDir(), "Roblox Story Studio", "Projects");
   return {
@@ -96,5 +116,6 @@ export async function createTauriPlatform(): Promise<Platform> {
     secrets: tauriSecrets,
     settings: tauriSettings,
     gemini: tauriGemini,
+    tts: tauriTts,
   };
 }

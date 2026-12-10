@@ -11,6 +11,7 @@ import { useProjectImage } from "./hooks";
 import { Segmented } from "./Segmented";
 import { baseName } from "./NewProjectScreen";
 import { AnalysisTab } from "./AnalysisTab";
+import { AudioTab } from "./AudioTab";
 
 type SaveState = "saved" | "saving" | "unsaved" | "error";
 
@@ -63,7 +64,7 @@ export function ProjectScreen(props: { dir: string; onBack: () => void; onOpenSe
   const [project, setProject] = useState<LoadedProject | null>(null);
   const [data, setData] = useState<ProjectData | null>(null);
   const [text, setText] = useState("");
-  const [tab, setTab] = useState<"script" | "analysis" | "characters">("script");
+  const [tab, setTab] = useState<"script" | "analysis" | "audio" | "characters">("script");
   const [save, setSave] = useState<SaveState>("saved");
   const [message, setMessage] = useState<string | null>(null);
   const [title, setTitle] = useState("");
@@ -346,6 +347,9 @@ export function ProjectScreen(props: { dir: string; onBack: () => void; onOpenSe
         <button role="tab" aria-selected={tab === "analysis"} className={tab === "analysis" ? "tab active" : "tab"} onClick={() => setTab("analysis")}>
           {t("tabAnalysis")}
         </button>
+        <button role="tab" aria-selected={tab === "audio"} className={tab === "audio" ? "tab active" : "tab"} onClick={() => setTab("audio")}>
+          {t("tabAudio")}
+        </button>
         <button role="tab" aria-selected={tab === "characters"} className={tab === "characters" ? "tab active" : "tab"} onClick={() => setTab("characters")}>
           {t("tabCharacters")} ({data.characters.length})
         </button>
@@ -366,6 +370,8 @@ export function ProjectScreen(props: { dir: string; onBack: () => void; onOpenSe
       {tab === "analysis" && (
         <AnalysisTab key={analysisRev} dir={dir} data={data} flushScript={flush} onData={setData} onScriptText={setText} />
       )}
+
+      {tab === "audio" && <AudioTab key={analysisRev} dir={dir} onOpenSettings={props.onOpenSettings} />}
 
       {tab === "characters" && (
         <div>

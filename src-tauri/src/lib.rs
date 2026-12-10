@@ -4,6 +4,7 @@
 
 mod gemini;
 mod secrets;
+mod tts;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -15,7 +16,8 @@ pub fn run() {
             secrets::secret_set,
             secrets::secret_has,
             secrets::secret_delete,
-            gemini::gemini_generate
+            gemini::gemini_generate,
+            tts::gemini_tts
         ])
         .run(tauri::generate_context!())
         .expect("error while running Roblox Story Studio");
