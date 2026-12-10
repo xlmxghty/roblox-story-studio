@@ -3,6 +3,7 @@ name: Build macOS (DMG)
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     tags: ["v*"]
 
 permissions:
@@ -31,7 +32,7 @@ jobs:
       matrix:
         include:
           # Apple Silicon (ARM64) only.
-          - runner: macos-15
+          - runner: macos-latest
             target: aarch64-apple-darwin
             arch: arm64
     runs-on: ${{ matrix.runner }}
