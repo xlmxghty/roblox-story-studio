@@ -1,6 +1,6 @@
 import type { FileSystem } from "../core/fs";
 import type { GeminiTransport } from "../core/analysis/gemini";
-import type { TtsTransport } from "../core/audio/types";
+import type { PiperTransport, TtsTransport } from "../core/audio/types";
 import type { PickedFile } from "../core/types";
 
 export type PickKind = "script" | "images";
@@ -31,4 +31,6 @@ export interface Platform {
   settings: AppSettings;
   gemini: GeminiTransport;
   tts: TtsTransport;
+  /** Optional local Piper transport (wired to Rust backend in Stage P2). */
+  piper?: PiperTransport;
 }

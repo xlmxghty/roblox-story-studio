@@ -1,7 +1,14 @@
 import type { AnalysisLine, Emotion } from "../analysis/types";
 import { sha256Hex } from "../hash";
 import type { Lang } from "../types";
-import { DEFAULT_TTS_SAMPLE_RATE, type AudioManifest, type LineAudioEntry, type VoiceProfile } from "./types";
+import {
+  DEFAULT_PIPER_SPEED,
+  DEFAULT_TTS_SAMPLE_RATE,
+  type AudioManifest,
+  type LineAudioEntry,
+  type TtsEngine,
+  type VoiceProfile,
+} from "./types";
 
 const EMOTION_STYLE: Record<Emotion, string> = {
   neutral: "",
@@ -42,11 +49,46 @@ export interface TtsCacheKeyInput {
   sampleRate?: number;
 }
 
+/** Backward-compatible engine resolver: legacy VoiceProfiles without `engine` default to "gemini". */
+export function resolveVoiceEngine(voice?: VoiceProfile | null): TtsEngine {
+  return voice?.engine === "piper" ? "piper" : "gemini";
+}
+
+/** Normalizes Piper speaking speed multiplier to [0.5, 2.0] rounded to 2 decimal places. */
+export function normalizePiperSpeed(speed?: number): number {
+  if (typeof speed !== "number" || !Number.isFinite(speed)) return DEFAULT_PIPER_SPEED;
+  return Math.round(Math.max(0.5, Math.min(2.0, speed)) * 100) / 100;
+}
+
+/** True when the active engine for this VoiceProfile has its required voice/model configured. */
+export function isVoiceConfigured(voice?: VoiceProfile | null): boolean {
+  if (!voice) return false;
+  if (resolveVoiceEngine(voice) === "piper") {
+    return Boolean(voice.piperModelId && voice.piperModelId.trim());
+  }
+  return Boolean(voice.voiceName && voice.voiceName.trim());
+}
+
 /**
  * Computes a deterministic SHA-256 cache key for a single line's synthesis parameters.
- * Any change to text, language, model, voice settings, emotion, or intonation yields a new key.
+ * - Gemini: byte-for-byte compatible with the existing v1 cache key (never invalidates existing Gemini caches).
+ * - Piper: distinct schema with `engine: "piper"`, `text`, `language`, `piperModelId`, and `piperSpeed`
+ *   so switching engines never reuses a WAV produced by the other engine.
  */
 export async function computeTtsCacheKey(input: TtsCacheKeyInput): Promise<string> {
+  const engine = resolveVoiceEngine(input.voice);
+  if (engine === "piper") {
+    const canonical = JSON.stringify({
+      v: 1,
+      engine: "piper",
+      text: input.text.trim(),
+      language: input.language,
+      piperModelId: (input.voice.piperModelId ?? "").trim(),
+      piperSpeed: normalizePiperSpeed(input.voice.piperSpeed),
+    });
+    return sha256Hex(canonical);
+  }
+
   const canonical = JSON.stringify({
     v: 1,
     text: input.text.trim(),
@@ -83,7 +125,7 @@ export async function inspectLineAudioStatus(opts: {
   if (!line.included) return { status: "excluded" };
   if (!line.speakerId) return { status: "no_speaker" };
   const voice = manifest.characterVoices[line.speakerId];
-  if (!voice || !voice.voiceName.trim()) return { status: "no_voice" };
+  if (!voice || !isVoiceConfigured(voice)) return { status: "no_voice" };
 
   const cacheKey = await computeTtsCacheKey({
     text: line.text,

@@ -1,0 +1,252 @@
+name: Build Piper macOS ARM64 (separate native CLI engine)
+
+on:
+  workflow_dispatch:
+    inputs:
+      piper_ref:
+        description: "Official OHF-Voice/piper1-gpl git ref (tag or commit)"
+        required: true
+        default: "main"
+      release_tag:
+        description: "Optional GitHub Release tag (leave empty for artifact only — do not publish without approval)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-piper-arm64:
+    name: Build native Piper CLI (macOS ARM64, no Python)
+    runs-on: macos-latest
+    steps:
+      - name: Install build tools
+        run: brew install cmake ninja pkg-config
+
+      - name: Checkout official OHF-Voice/piper1-gpl
+        run: |
+          git clone https://github.com/OHF-Voice/piper1-gpl.git piper-src
+          cd piper-src
+          git checkout "${{ github.event.inputs.piper_ref }}"
+          git rev-parse HEAD > ../SOURCE_COMMIT.txt
+          cat ../SOURCE_COMMIT.txt
+
+      - name: Build native libpiper (ARM64, no Python)
+        run: |
+          cd piper-src/libpiper
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_INSTALL_PREFIX="$PWD/install"
+          cmake --build build --config Release
+          cmake --install build
+          ls -la "$PWD/install"
+          ls -la "$PWD/install/lib" || true
+
+      - name: Compile standalone native C++ CLI wrapper linked against libpiper
+        run: |
+          cat <<'EOF' > piper_cli.cpp
+          #include <algorithm>
+          #include <cmath>
+          #include <cstdint>
+          #include <cstring>
+          #include <fstream>
+          #include <iostream>
+          #include <sstream>
+          #include <string>
+          #include <vector>
+          #include "piper.h"
+
+          static void write_u16_le(std::ofstream &out, uint16_t v) {
+            char b[2] = {static_cast<char>(v & 0xFF), static_cast<char>((v >> 8) & 0xFF)};
+            out.write(b, 2);
+          }
+
+          static void write_u32_le(std::ofstream &out, uint32_t v) {
+            char b[4] = {
+                static_cast<char>(v & 0xFF),
+                static_cast<char>((v >> 8) & 0xFF),
+                static_cast<char>((v >> 16) & 0xFF),
+                static_cast<char>((v >> 24) & 0xFF),
+            };
+            out.write(b, 4);
+          }
+
+          static bool write_wav(const std::string &path, const std::vector<int16_t> &samples, uint32_t sample_rate) {
+            std::ofstream out(path, std::ios::binary);
+            if (!out) return false;
+            const uint16_t channels = 1;
+            const uint16_t bits = 16;
+            const uint32_t data_bytes = static_cast<uint32_t>(samples.size() * sizeof(int16_t));
+            const uint32_t byte_rate = sample_rate * channels * (bits / 8);
+            const uint16_t block_align = channels * (bits / 8);
+
+            out.write("RIFF", 4);
+            write_u32_le(out, 36 + data_bytes);
+            out.write("WAVE", 4);
+            out.write("fmt ", 4);
+            write_u32_le(out, 16);
+            write_u16_le(out, 1); // PCM
+            write_u16_le(out, channels);
+            write_u32_le(out, sample_rate);
+            write_u32_le(out, byte_rate);
+            write_u16_le(out, block_align);
+            write_u16_le(out, bits);
+            out.write("data", 4);
+            write_u32_le(out, data_bytes);
+            out.write(reinterpret_cast<const char *>(samples.data()), data_bytes);
+            return static_cast<bool>(out);
+          }
+
+          int main(int argc, char **argv) {
+            std::string model_path;
+            std::string config_path;
+            std::string espeak_data;
+            std::string output_file;
+            float length_scale = 1.0f;
+
+            for (int i = 1; i < argc; ++i) {
+              std::string arg = argv[i];
+              if (arg == "--version") {
+                std::cout << "piper-cli (OHF-Voice/piper1-gpl libpiper)\n";
+                return 0;
+              } else if (arg == "--model" && i + 1 < argc) {
+                model_path = argv[++i];
+              } else if (arg == "--config" && i + 1 < argc) {
+                config_path = argv[++i];
+              } else if (arg == "--espeak_data" && i + 1 < argc) {
+                espeak_data = argv[++i];
+              } else if (arg == "--output_file" && i + 1 < argc) {
+                output_file = argv[++i];
+              } else if (arg == "--length_scale" && i + 1 < argc) {
+                length_scale = std::stof(argv[++i]);
+              }
+            }
+
+            if (model_path.empty() || output_file.empty() || espeak_data.empty()) {
+              std::cerr << "Usage: piper --model <onnx> [--config <json>] --espeak_data <dir> --output_file <wav> [--length_scale <f>]\n";
+              return 2;
+            }
+
+            std::ostringstream ss;
+            ss << std::cin.rdbuf();
+            std::string text = ss.str();
+            while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+            if (text.empty()) {
+              std::cerr << "Empty input text on stdin\n";
+              return 3;
+            }
+
+            piper_synthesizer *synth = piper_create(
+                model_path.c_str(),
+                config_path.empty() ? nullptr : config_path.c_str(),
+                espeak_data.c_str());
+            if (!synth) {
+              std::cerr << "piper_create failed (check model, config, and espeak-ng-data)\n";
+              return 4;
+            }
+
+            piper_synthesize_options opts = piper_default_synthesize_options(synth);
+            opts.length_scale = length_scale;
+
+            if (piper_synthesize_start(synth, text.c_str(), &opts) != PIPER_OK) {
+              std::cerr << "piper_synthesize_start failed\n";
+              piper_free(synth);
+              return 5;
+            }
+
+            std::vector<int16_t> pcm;
+            uint32_t sample_rate = 22050;
+            piper_audio_chunk chunk{};
+            while (true) {
+              int rc = piper_synthesize_next(synth, &chunk);
+              if (chunk.sample_rate > 0) sample_rate = static_cast<uint32_t>(chunk.sample_rate);
+              if (chunk.samples && chunk.num_samples > 0) {
+                pcm.reserve(pcm.size() + chunk.num_samples);
+                for (size_t i = 0; i < chunk.num_samples; ++i) {
+                  float s = std::max(-1.0f, std::min(1.0f, chunk.samples[i]));
+                  pcm.push_back(static_cast<int16_t>(std::lrintf(s * 32767.0f)));
+                }
+              }
+              if (rc == PIPER_DONE) break;
+              if (rc != PIPER_OK) {
+                std::cerr << "piper_synthesize_next failed with code " << rc << "\n";
+                piper_free(synth);
+                return 6;
+              }
+            }
+
+            piper_free(synth);
+            if (pcm.empty() || !write_wav(output_file, pcm, sample_rate)) {
+              std::cerr << "Failed to write WAV output\n";
+              return 7;
+            }
+            return 0;
+          }
+          EOF
+
+          INSTALL_DIR="$PWD/piper-src/libpiper/install"
+          clang++ -std=c++17 -O2 -arch arm64 piper_cli.cpp \
+            -I"$INSTALL_DIR/include" \
+            -L"$INSTALL_DIR/lib" -lpiper \
+            -Wl,-rpath,@executable_path/lib \
+            -o piper
+
+      - name: Package standalone archive with runtime libs, espeak-ng-data, and licenses
+        run: |
+          INSTALL_DIR="$PWD/piper-src/libpiper/install"
+          mkdir -p dist/piper-pkg/lib
+          cp piper dist/piper-pkg/piper
+          chmod +x dist/piper-pkg/piper
+          cp -R "$INSTALL_DIR"/lib/*.dylib dist/piper-pkg/lib/
+          # Copy espeak-ng-data directory from install or build tree
+          ESPEAK_SRC=$(find "$PWD/piper-src/libpiper" -type d -name "espeak-ng-data" | head -n 1)
+          test -n "$ESPEAK_SRC"
+          cp -R "$ESPEAK_SRC" dist/piper-pkg/espeak-ng-data
+
+          # Fix install_name / rpath on dylibs so nothing references runner paths
+          for d in dist/piper-pkg/lib/*.dylib; do
+            install_name_tool -id "@rpath/$(basename "$d")" "$d" || true
+          done
+
+          # Include licenses and exact source provenance
+          cp piper-src/COPYING dist/piper-pkg/LICENSE-PIPER-GPL-3.0.txt 2>/dev/null || cp piper-src/LICENSE* dist/piper-pkg/ || true
+          cp SOURCE_COMMIT.txt dist/piper-pkg/SOURCE_COMMIT.txt
+          echo "${{ github.event.inputs.piper_ref }}" > dist/piper-pkg/VERSION
+
+          # Ad-hoc sign binary and dylibs for Apple Silicon
+          codesign --force --sign - dist/piper-pkg/lib/*.dylib
+          codesign --force --sign - dist/piper-pkg/piper
+
+          # Smoke test the packaged CLI directly before archiving
+          file dist/piper-pkg/piper
+          otool -L dist/piper-pkg/piper
+          ./dist/piper-pkg/piper --version
+
+          mkdir -p out
+          tar -czf out/piper-macos-arm64.tar.gz -C dist/piper-pkg .
+          (cd out && shasum -a 256 piper-macos-arm64.tar.gz > SHA256SUMS.txt)
+          tar -tzf out/piper-macos-arm64.tar.gz | head -n 40
+          cat out/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: piper-macos-arm64
+          path: |
+            out/piper-macos-arm64.tar.gz
+            out/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish separate Piper release (only when release_tag is explicitly set)
+        if: ${{ github.event.inputs.release_tag != '' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag }}
+          name: "Piper macOS ARM64 (${{ github.event.inputs.release_tag }})"
+          body: |
+            Reproducible macOS ARM64 native CLI build from official `OHF-Voice/piper1-gpl` (GPL-3.0-or-later).
+            Includes `piper` CLI, `libpiper.dylib`, `libonnxruntime.dylib` (MIT), `espeak-ng-data` (GPL-3.0), licenses, and `SHA256SUMS.txt`.
+            Distributed separately from the Roblox Story Studio DMG.
+          files: |
+            out/piper-macos-arm64.tar.gz
+            out/SHA256SUMS.txt

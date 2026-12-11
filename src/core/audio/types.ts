@@ -3,6 +3,9 @@ import type { GeminiErrorCode } from "../analysis/gemini";
 /** Dedicated TTS model; does not affect the story-generation/analysis model (gemini-3.8-flash). */
 export const DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts";
 export const DEFAULT_TTS_SAMPLE_RATE = 24000;
+export const DEFAULT_PIPER_SPEED = 1.0;
+
+export type TtsEngine = "gemini" | "piper";
 
 /** Curated subset of official Gemini prebuilt voices for Russian and English stories. */
 export const PRESET_TTS_VOICES = [
@@ -19,15 +22,23 @@ export const PRESET_TTS_VOICES = [
 export type SpeakingPace = "slow" | "normal" | "fast";
 
 export interface VoiceProfile {
-  /** Prebuilt Gemini voice name (e.g. "Kore", "Puck") or voice ID. */
+  /** Selected TTS engine for this character. Omitted in legacy manifests -> defaults to "gemini". */
+  engine?: TtsEngine;
+  /** Prebuilt Gemini voice name (e.g. "Kore", "Puck") or voice ID. Preserved when switching to Piper. */
   voiceName: string;
-  /** Persistent style direction for this character (can be empty). */
+  /** Persistent style direction for Gemini (can be empty). */
   stylePrompt: string;
   pace?: SpeakingPace;
+  /** Local Piper voice model ID (e.g. "ru_RU-dmitri-medium"). Preserved when switching to Gemini. */
+  piperModelId?: string;
+  /** Local Piper speaking speed multiplier (0.5..2.0, default 1.0; maps to length_scale = 1 / speed). */
+  piperSpeed?: number;
 }
 
 export interface LineAudioEntry {
   lineId: string;
+  /** Engine that produced this WAV. Omitted in legacy manifests -> "gemini". */
+  engine?: TtsEngine;
   /** Relative path inside the project folder, e.g. "audio/lines/ln-a1b2c3d4.wav". */
   file: string;
   /** SHA-256 of canonical synthesis inputs (text, language, model, voice, style, emotion, intonation). */
@@ -68,9 +79,80 @@ export interface TtsRequest {
   sampleRate?: number;
 }
 
-/** Host TTS transport. Real implementation lives in Rust (`gemini_tts`), fakes in tests. */
+/** Host Gemini TTS transport. Real implementation lives in Rust (`gemini_tts`), fakes in tests. */
 export interface TtsTransport {
   synthesize(req: TtsRequest): Promise<Uint8Array>;
+}
+
+export interface PiperSynthesisRequest {
+  modelId: string;
+  text: string;
+  /** Speed multiplier (0.5..2.0, default 1.0). */
+  speed?: number;
+}
+
+export interface PiperInstallStatus {
+  installed: boolean;
+  binaryPath?: string;
+  version?: string;
+  reason?: string;
+}
+
+export interface PiperInstalledModel {
+  modelId: string;
+  onnxPath: string;
+  configPath: string;
+  modelCardPath?: string;
+  bytes: number;
+}
+
+export interface PiperDownloadProgress {
+  modelId: string;
+  downloadedBytes: number;
+  totalBytes?: number;
+  file: "onnx" | "config" | "model_card";
+}
+
+export interface PiperDownloadStatus {
+  state: "idle" | "downloading" | "verifying" | "cancelled" | "failed";
+  modelId?: string;
+  downloadedBytes: number;
+  totalBytes?: number;
+  file?: string;
+  error?: string;
+}
+
+/** Host local Piper transport (implemented in Rust `src-tauri/src/piper.rs`, fakes in tests). */
+export interface PiperTransport {
+  checkStatus(): Promise<PiperInstallStatus>;
+  installEngine(): Promise<PiperInstallStatus>;
+  uninstallEngine(confirmed: boolean): Promise<void>;
+  listInstalledModels(): Promise<PiperInstalledModel[]>;
+  downloadModel(modelId: string, onProgress?: (p: PiperDownloadProgress) => void): Promise<PiperInstalledModel>;
+  getDownloadStatus(): Promise<PiperDownloadStatus>;
+  cancelDownload(): Promise<void>;
+  deleteModel(modelId: string): Promise<void>;
+  synthesize(req: PiperSynthesisRequest): Promise<Uint8Array>;
+}
+
+export type PiperErrorCode =
+  | "not_installed"
+  | "model_missing"
+  | "invalid_model"
+  | "process_failed"
+  | "timeout"
+  | "io"
+  | "network"
+  | "unknown";
+
+export class PiperError extends Error {
+  constructor(
+    public code: PiperErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "PiperError";
+  }
 }
 
 export class TtsError extends Error {

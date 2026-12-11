@@ -11,8 +11,19 @@ import {
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { documentDir } from "@tauri-apps/api/path";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { GeminiError, type GeminiErrorCode, type GeminiTransport } from "../core/analysis/gemini";
-import { TtsError, type TtsTransport } from "../core/audio/types";
+import {
+  PiperError,
+  TtsError,
+  type PiperDownloadProgress,
+  type PiperDownloadStatus,
+  type PiperErrorCode,
+  type PiperInstallStatus,
+  type PiperInstalledModel,
+  type PiperTransport,
+  type TtsTransport,
+} from "../core/audio/types";
 import { basename, join, type DirEntry, type FileSystem } from "../core/fs";
 import type { PickedFile } from "../core/types";
 import type { AppSettings, PickKind, Platform, Secrets } from "./types";
@@ -98,6 +109,101 @@ const tauriTts: TtsTransport = {
   },
 };
 
+const PIPER_CODES: PiperErrorCode[] = [
+  "not_installed",
+  "model_missing",
+  "invalid_model",
+  "process_failed",
+  "timeout",
+  "io",
+  "network",
+  "unknown",
+];
+
+function toPiperError(e: unknown): PiperError {
+  const o = (typeof e === "object" && e !== null ? e : {}) as { code?: string; message?: string };
+  const code = PIPER_CODES.includes(o.code as PiperErrorCode) ? (o.code as PiperErrorCode) : "unknown";
+  return new PiperError(code, o.message ?? String(e));
+}
+
+const tauriPiper: PiperTransport = {
+  async checkStatus() {
+    try {
+      return await invoke<PiperInstallStatus>("piper_status");
+    } catch (e) {
+      throw toPiperError(e);
+    }
+  },
+  async installEngine() {
+    try {
+      return await invoke<PiperInstallStatus>("piper_install_engine");
+    } catch (e) {
+      throw toPiperError(e);
+    }
+  },
+  async uninstallEngine(confirmed) {
+    try {
+      await invoke<void>("piper_uninstall_engine", { confirmed });
+    } catch (e) {
+      throw toPiperError(e);
+    }
+  },
+  async listInstalledModels() {
+    try {
+      return await invoke<PiperInstalledModel[]>("piper_list_models");
+    } catch (e) {
+      throw toPiperError(e);
+    }
+  },
+  async downloadModel(modelId, onProgress) {
+    const unlisten = onProgress
+      ? await listen<PiperDownloadProgress>("piper-download-progress", (ev) => {
+          if (ev.payload.modelId === modelId) onProgress(ev.payload);
+        })
+      : null;
+    try {
+      return await invoke<PiperInstalledModel>("piper_download_model", { modelId });
+    } catch (e) {
+      throw toPiperError(e);
+    } finally {
+      unlisten?.();
+    }
+  },
+  async getDownloadStatus() {
+    try {
+      return await invoke<PiperDownloadStatus>("piper_download_status");
+    } catch (e) {
+      throw toPiperError(e);
+    }
+  },
+  async cancelDownload() {
+    try {
+      await invoke<void>("piper_cancel_download");
+    } catch (e) {
+      throw toPiperError(e);
+    }
+  },
+  async deleteModel(modelId) {
+    try {
+      await invoke<void>("piper_delete_model", { modelId });
+    } catch (e) {
+      throw toPiperError(e);
+    }
+  },
+  async synthesize(req) {
+    try {
+      const raw = await invoke<number[]>("piper_synthesize", {
+        modelId: req.modelId,
+        text: req.text,
+        speed: req.speed,
+      });
+      return new Uint8Array(raw);
+    } catch (e) {
+      throw toPiperError(e);
+    }
+  },
+};
+
 export async function createTauriPlatform(): Promise<Platform> {
   const projectsRoot = join(await documentDir(), "Roblox Story Studio", "Projects");
   return {
@@ -117,5 +223,6 @@ export async function createTauriPlatform(): Promise<Platform> {
     settings: tauriSettings,
     gemini: tauriGemini,
     tts: tauriTts,
+    piper: tauriPiper,
   };
 }

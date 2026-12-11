@@ -3,15 +3,24 @@ import { estimateDurationSec } from "../analysis/text";
 import type { Analysis, AnalysisLine } from "../analysis/types";
 import { join, type FileSystem } from "../fs";
 import type { ProjectRepository } from "../repository";
-import { buildSpeechStyle, computeTtsCacheKey, isLineAudioFresh } from "./cache";
+import {
+  buildSpeechStyle,
+  computeTtsCacheKey,
+  isLineAudioFresh,
+  isVoiceConfigured,
+  normalizePiperSpeed,
+  resolveVoiceEngine,
+} from "./cache";
 import {
   DEFAULT_TTS_MODEL,
   DEFAULT_TTS_SAMPLE_RATE,
+  PiperError,
   TtsCancelled,
   TtsSpeakerMissingError,
   TtsValidationError,
   type AudioManifest,
   type LineAudioEntry,
+  type PiperTransport,
   type TtsTransport,
   type VoiceProfile,
 } from "./types";
@@ -38,7 +47,7 @@ export function createDefaultAudioManifest(now: () => string = () => new Date().
 export function resolveVoiceForLine(line: AnalysisLine, manifest: AudioManifest): VoiceProfile | null {
   if (!line.speakerId) return null;
   const v = manifest.characterVoices[line.speakerId];
-  return v && v.voiceName.trim() ? v : null;
+  return v && isVoiceConfigured(v) ? v : null;
 }
 
 export interface SynthesizeLineOptions {
@@ -49,6 +58,8 @@ export interface SynthesizeLineOptions {
   repo: ProjectRepository;
   fs: FileSystem;
   transport: TtsTransport;
+  /** Optional local Piper transport; required only for characters configured with engine === "piper". */
+  piper?: PiperTransport;
   /** When true, bypasses the SHA-256 cache and re-synthesizes only this line. */
   force?: boolean;
   sampleRate?: number;
@@ -107,14 +118,36 @@ export async function synthesizeLine(opts: SynthesizeLineOptions): Promise<Synth
 
   if (opts.signal?.aborted) throw new TtsCancelled();
 
-  const style = buildSpeechStyle(line, voice);
-  const wavBytes = await opts.transport.synthesize({
-    model,
-    text: line.text.trim(),
-    voice: voice.voiceName.trim(),
-    style: style || undefined,
-    sampleRate,
-  });
+  const engine = resolveVoiceEngine(voice);
+  let wavBytes: Uint8Array;
+  let entryModel: string;
+  let entryVoiceName: string;
+
+  if (engine === "piper") {
+    // Strict rule: never silently fall back to Gemini if Piper is unavailable or not installed.
+    if (!opts.piper) {
+      throw new PiperError("not_installed", "Local Piper engine is not installed or unavailable.");
+    }
+    const piperModelId = voice.piperModelId!.trim();
+    wavBytes = await opts.piper.synthesize({
+      modelId: piperModelId,
+      text: line.text.trim(),
+      speed: normalizePiperSpeed(voice.piperSpeed),
+    });
+    entryModel = "piper";
+    entryVoiceName = piperModelId;
+  } else {
+    const style = buildSpeechStyle(line, voice);
+    wavBytes = await opts.transport.synthesize({
+      model,
+      text: line.text.trim(),
+      voice: voice.voiceName.trim(),
+      style: style || undefined,
+      sampleRate,
+    });
+    entryModel = model;
+    entryVoiceName = voice.voiceName.trim();
+  }
 
   if (opts.signal?.aborted) throw new TtsCancelled();
 
@@ -124,6 +157,7 @@ export async function synthesizeLine(opts: SynthesizeLineOptions): Promise<Synth
 
   const entry: LineAudioEntry = {
     lineId: line.id,
+    engine,
     file: relFile,
     cacheKey,
     durationSec: wavInfo.durationSec,
@@ -131,8 +165,8 @@ export async function synthesizeLine(opts: SynthesizeLineOptions): Promise<Synth
     channels: wavInfo.channels,
     bitsPerSample: wavInfo.bitsPerSample,
     bytes: wavBytes.byteLength,
-    model,
-    voiceName: voice.voiceName.trim(),
+    model: entryModel,
+    voiceName: entryVoiceName,
     createdAt: ts,
   };
 
@@ -179,6 +213,7 @@ export async function synthesizeAll(opts: {
   repo: ProjectRepository;
   fs: FileSystem;
   transport: TtsTransport;
+  piper?: PiperTransport;
   force?: boolean;
   sampleRate?: number;
   signal?: AbortSignal;
@@ -221,6 +256,7 @@ export async function synthesizeAll(opts: {
       repo: opts.repo,
       fs: opts.fs,
       transport: opts.transport,
+      piper: opts.piper,
       force: opts.force,
       sampleRate: opts.sampleRate,
       signal: opts.signal,

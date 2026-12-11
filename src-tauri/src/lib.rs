@@ -3,12 +3,14 @@
 // Later stages add: ONNX background removal, Piper, FFmpeg.
 
 mod gemini;
+mod piper;
 mod secrets;
 mod tts;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(piper::PiperRuntimeState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
@@ -17,7 +19,16 @@ pub fn run() {
             secrets::secret_has,
             secrets::secret_delete,
             gemini::gemini_generate,
-            tts::gemini_tts
+            tts::gemini_tts,
+            piper::piper_status,
+            piper::piper_install_engine,
+            piper::piper_uninstall_engine,
+            piper::piper_list_models,
+            piper::piper_download_model,
+            piper::piper_download_status,
+            piper::piper_cancel_download,
+            piper::piper_delete_model,
+            piper::piper_synthesize
         ])
         .run(tauri::generate_context!())
         .expect("error while running Roblox Story Studio");
