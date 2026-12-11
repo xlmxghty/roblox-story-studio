@@ -1,6 +1,6 @@
 import { AppError, type Lang } from "../core/types";
 import { AnalysisCancelled, GeminiError, InvalidAiResponse } from "../core/analysis/gemini";
-import { TtsCancelled, TtsError, TtsSpeakerMissingError } from "../core/audio/types";
+import { PiperError, TtsCancelled, TtsError, TtsSpeakerMissingError } from "../core/audio/types";
 import { en, type Dict } from "./en";
 import { ru } from "./ru";
 
@@ -39,7 +39,21 @@ function describeGemini(e: GeminiError | TtsError, t: Translate): string {
   }
 }
 
+function describePiper(e: PiperError, t: Translate): string {
+  switch (e.code) {
+    case "not_installed": return t("errPiperNotInstalled");
+    case "model_missing": return t("errPiperModelMissing");
+    case "invalid_model": return t("errPiperInvalidModel");
+    case "process_failed": return t("errPiperProcess");
+    case "timeout": return t("errPiperTimeout");
+    case "network": return t("errPiperNetwork");
+    case "io": return t("errPiperIo");
+    default: return t("errPiperUnknown");
+  }
+}
+
 export function describeError(e: unknown, t: Translate): string {
+  if (e instanceof PiperError) return describePiper(e, t);
   if (e instanceof GeminiError || e instanceof TtsError) return describeGemini(e, t);
   if (e instanceof TtsSpeakerMissingError) {
     return e.reason === "no_speaker" ? t("audioErrNoSpeaker") : t("audioErrNoVoice");

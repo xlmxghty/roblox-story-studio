@@ -1,21 +1,33 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Analysis, AnalysisCharacter, AnalysisLine } from "../core/analysis/types";
-import { inspectLineAudioStatus, type LineAudioStatus } from "../core/audio/cache";
-import { createDefaultAudioManifest, resolveVoiceForLine, synthesizeAll, synthesizeLine } from "../core/audio/engine";
 import {
+  inspectLineAudioStatus,
+  isVoiceConfigured,
+  normalizePiperSpeed,
+  resolveVoiceEngine,
+  type LineAudioStatus,
+} from "../core/audio/cache";
+import { createDefaultAudioManifest, resolveVoiceForLine, synthesizeAll, synthesizeLine } from "../core/audio/engine";
+import { PIPER_VOICE_CATALOG } from "../core/audio/piperCatalog";
+import {
+  DEFAULT_PIPER_SPEED,
   DEFAULT_TTS_MODEL,
   DEFAULT_TTS_SAMPLE_RATE,
   PRESET_TTS_VOICES,
+  PiperError,
   TtsCancelled,
   type AudioManifest,
   type LineAudioEntry,
+  type PiperInstallStatus,
   type SpeakingPace,
+  type TtsEngine,
   type VoiceProfile,
 } from "../core/audio/types";
 import { parseWav } from "../core/audio/wav";
 import { join } from "../core/fs";
 import type { Key } from "../i18n";
 import { useApp } from "./context";
+import { PiperModelsPanel, piperModelLabel } from "./PiperModelsPanel";
 
 const STATUS_KEY: Record<LineAudioStatus, Key> = {
   ready: "audioStatusReady",
@@ -83,12 +95,19 @@ function AudioLineCard(props: {
         ? "badge warn"
         : "badge muted";
 
+  const engine = resolveVoiceEngine(voice);
+  const voiceBadge = voice
+    ? engine === "piper"
+      ? `${t("audioEnginePiper")} · ${piperModelLabel(voice.piperModelId ?? "", t)}`
+      : voice.voiceName
+    : null;
+
   return (
     <div className={line.included ? "line" : "line muted-line"} data-testid="audio-line">
       <div className="row between wrap">
         <div className="row wrap">
           <strong>{character ? character.name : t("audioStatusNoSpeaker")}</strong>
-          {voice && <span className="badge muted">{voice.voiceName}</span>}
+          {voiceBadge && <span className="badge muted">{voiceBadge}</span>}
           {line.intonation.trim() && <span className="muted small">({line.intonation.trim()})</span>}
           <span className={badgeClass}>{t(STATUS_KEY[status])}</span>
           {entry && hasFile && <span className="muted small">{t("audioDuration", { sec: entry.durationSec })}</span>}
@@ -124,9 +143,16 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
   const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [piperInstalled, setPiperInstalled] = useState(false);
+  const [piperModelIds, setPiperModelIds] = useState<Set<string>>(new Set());
 
   const abortRef = useRef<AbortController | null>(null);
   const previewUrlsRef = useRef<Record<string, string>>({});
+
+  const handlePiperStateChange = useCallback((st: PiperInstallStatus, ids: string[]) => {
+    setPiperInstalled(st.installed);
+    setPiperModelIds(new Set(ids));
+  }, []);
 
   const refreshStatuses = useCallback(
     async (an: Analysis, mf: AudioManifest) => {
@@ -179,18 +205,21 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
     };
   }, [repo, platform, dir, err, refreshStatuses]);
 
-  async function updateCharacterVoice(charId: string, patch: Partial<VoiceProfile> | null) {
+  async function updateCharacterVoice(charId: string, patch: Partial<VoiceProfile>) {
     if (!manifest || !analysis) return;
     setErrorMsg(null);
     const nextVoices = { ...manifest.characterVoices };
-    if (patch === null) {
-      delete nextVoices[charId];
-    } else {
-      const prev = nextVoices[charId] ?? { voiceName: "", stylePrompt: "", pace: "normal" as SpeakingPace };
-      const merged: VoiceProfile = { ...prev, ...patch };
-      if (!merged.voiceName.trim()) delete nextVoices[charId];
-      else nextVoices[charId] = merged;
-    }
+    const prev: VoiceProfile = nextVoices[charId] ?? {
+      engine: "gemini",
+      voiceName: "",
+      stylePrompt: "",
+      pace: "normal",
+      piperModelId: "",
+      piperSpeed: DEFAULT_PIPER_SPEED,
+    };
+    const merged: VoiceProfile = { ...prev, ...patch };
+    nextVoices[charId] = merged;
+
     const next: AudioManifest = {
       ...manifest,
       model: DEFAULT_TTS_MODEL,
@@ -209,28 +238,45 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
   async function previewCharacterVoice(char: AnalysisCharacter) {
     if (!manifest) return;
     const voice = manifest.characterVoices[char.id];
-    if (!voice || !voice.voiceName.trim()) {
+    if (!voice || !isVoiceConfigured(voice)) {
       setErrorMsg(t("audioErrNoVoice"));
       return;
     }
     setErrorMsg(null);
     setStatusMsg(null);
-    const keyOk = await platform.secrets.has("gemini_api_key").catch(() => false);
-    setHasKey(keyOk);
-    if (!keyOk) {
-      setErrorMsg(t("audioNoKeyNotice"));
-      return;
+    const engine = resolveVoiceEngine(voice);
+
+    if (engine === "gemini") {
+      const keyOk = await platform.secrets.has("gemini_api_key").catch(() => false);
+      setHasKey(keyOk);
+      if (!keyOk) {
+        setErrorMsg(t("audioNoKeyNotice"));
+        return;
+      }
     }
 
     setPreviewCharId(char.id);
     try {
-      const wavBytes = await platform.tts.synthesize({
-        model: DEFAULT_TTS_MODEL,
-        text: t("audioPreviewSample", { name: char.name }),
-        voice: voice.voiceName,
-        style: voice.stylePrompt.trim() || undefined,
-        sampleRate: DEFAULT_TTS_SAMPLE_RATE,
-      });
+      const sampleText = t("audioPreviewSample", { name: char.name });
+      let wavBytes: Uint8Array;
+      if (engine === "piper") {
+        if (!platform.piper) {
+          throw new PiperError("not_installed", "Local Piper engine is not installed.");
+        }
+        wavBytes = await platform.piper.synthesize({
+          modelId: voice.piperModelId!.trim(),
+          text: sampleText,
+          speed: normalizePiperSpeed(voice.piperSpeed),
+        });
+      } else {
+        wavBytes = await platform.tts.synthesize({
+          model: DEFAULT_TTS_MODEL,
+          text: sampleText,
+          voice: voice.voiceName,
+          style: voice.stylePrompt.trim() || undefined,
+          sampleRate: DEFAULT_TTS_SAMPLE_RATE,
+        });
+      }
       parseWav(wavBytes);
       const copy = new Uint8Array(wavBytes.byteLength);
       copy.set(wavBytes);
@@ -250,17 +296,22 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
     if (!analysis || !manifest) return;
     setErrorMsg(null);
     setStatusMsg(null);
-    const keyOk = await platform.secrets.has("gemini_api_key").catch(() => false);
-    setHasKey(keyOk);
-    if (!keyOk) {
-      setErrorMsg(t("audioNoKeyNotice"));
-      return;
+
+    const eligibleLines = analysis.lines.filter((l) => l.included && resolveVoiceForLine(l, manifest));
+    const needsGeminiKey = eligibleLines.some((l) => resolveVoiceEngine(resolveVoiceForLine(l, manifest)) === "gemini");
+    if (needsGeminiKey) {
+      const keyOk = await platform.secrets.has("gemini_api_key").catch(() => false);
+      setHasKey(keyOk);
+      if (!keyOk) {
+        setErrorMsg(t("audioNoKeyNotice"));
+        return;
+      }
     }
 
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     setBatchBusy(true);
-    setProgress({ done: 0, total: analysis.lines.filter((l) => l.included && resolveVoiceForLine(l, manifest)).length });
+    setProgress({ done: 0, total: eligibleLines.length });
 
     try {
       const res = await synthesizeAll({
@@ -270,6 +321,7 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
         repo,
         fs: platform.fs,
         transport: platform.tts,
+        piper: platform.piper,
         force,
         signal: ctrl.signal,
         onProgress: async (p) => {
@@ -308,11 +360,16 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
     if (!analysis || !manifest) return;
     setErrorMsg(null);
     setStatusMsg(null);
-    const keyOk = await platform.secrets.has("gemini_api_key").catch(() => false);
-    setHasKey(keyOk);
-    if (!keyOk) {
-      setErrorMsg(t("audioNoKeyNotice"));
-      return;
+
+    const line = analysis.lines.find((l) => l.id === lineId);
+    const voice = line ? resolveVoiceForLine(line, manifest) : null;
+    if (resolveVoiceEngine(voice) === "gemini") {
+      const keyOk = await platform.secrets.has("gemini_api_key").catch(() => false);
+      setHasKey(keyOk);
+      if (!keyOk) {
+        setErrorMsg(t("audioNoKeyNotice"));
+        return;
+      }
     }
 
     setBusyLineId(lineId);
@@ -325,6 +382,7 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
         repo,
         fs: platform.fs,
         transport: platform.tts,
+        piper: platform.piper,
         force: true,
       });
       setManifest(res.manifest);
@@ -368,20 +426,32 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
 
       <p className="muted small">{t("audioModelNotice", { model: DEFAULT_TTS_MODEL })}</p>
 
+      <PiperModelsPanel disabled={batchBusy || busyLineId !== null} onStateChange={handlePiperStateChange} />
+
       <h2 className="h2">{t("audioCharactersTitle")}</h2>
       {analysis.characters.map((char) => {
         const voice = manifest.characterVoices[char.id];
+        const engine: TtsEngine = resolveVoiceEngine(voice);
+        const configured = isVoiceConfigured(voice);
         const previewUrl = previewUrls[char.id];
+        const selectedPiperId = voice?.piperModelId ?? "";
+        const piperSpeed = normalizePiperSpeed(voice?.piperSpeed);
+        const activeBadge = configured
+          ? engine === "piper"
+            ? `${t("audioEnginePiper")} · ${piperModelLabel(selectedPiperId, t)}`
+            : voice!.voiceName
+          : null;
+
         return (
           <div className="bible-card" key={char.id} data-testid={`voice-char-${char.id}`}>
             <div className="row between wrap">
               <div className="row wrap">
                 <strong>{char.name}</strong>
-                {voice && <span className="badge">{voice.voiceName}</span>}
+                {activeBadge && <span className="badge">{activeBadge}</span>}
               </div>
               <button
                 className="btn"
-                disabled={!voice || previewCharId === char.id || batchBusy}
+                disabled={!configured || previewCharId === char.id || batchBusy}
                 onClick={() => void previewCharacterVoice(char)}
               >
                 {previewCharId === char.id ? t("audioPreviewLoading") : t("audioPreviewBtn")}
@@ -390,49 +460,111 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
 
             <div className="row wrap">
               <label className="inline">
-                <span>{t("audioVoiceLabel")}</span>
+                <span>{t("audioEngineLabel")}</span>
                 <select
-                  aria-label={`${t("audioVoiceLabel")}: ${char.name}`}
-                  value={voice?.voiceName ?? ""}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    void updateCharacterVoice(char.id, v ? { voiceName: v } : null);
-                  }}
+                  aria-label={`${t("audioEngineLabel")}: ${char.name}`}
+                  value={engine}
+                  onChange={(e) => void updateCharacterVoice(char.id, { engine: e.target.value as TtsEngine })}
                 >
-                  <option value="">{t("audioVoiceUnassigned")}</option>
-                  {PRESET_TTS_VOICES.map((v) => (
-                    <option key={v} value={v}>
-                      {v}
-                    </option>
-                  ))}
+                  <option value="gemini">{t("audioEngineGemini")}</option>
+                  <option value="piper">{t("audioEnginePiper")}</option>
                 </select>
               </label>
 
-              <label className="inline">
-                <span>{t("audioPaceLabel")}</span>
-                <select
-                  aria-label={`${t("audioPaceLabel")}: ${char.name}`}
-                  value={voice?.pace ?? "normal"}
-                  disabled={!voice}
-                  onChange={(e) => void updateCharacterVoice(char.id, { pace: e.target.value as SpeakingPace })}
-                >
-                  <option value="slow">{t("audioPaceSlow")}</option>
-                  <option value="normal">{t("audioPaceNormal")}</option>
-                  <option value="fast">{t("audioPaceFast")}</option>
-                </select>
-              </label>
+              {engine === "gemini" ? (
+                <>
+                  <label className="inline">
+                    <span>{t("audioVoiceLabel")}</span>
+                    <select
+                      aria-label={`${t("audioVoiceLabel")}: ${char.name}`}
+                      value={voice?.voiceName ?? ""}
+                      onChange={(e) => void updateCharacterVoice(char.id, { engine: "gemini", voiceName: e.target.value })}
+                    >
+                      <option value="">{t("audioVoiceUnassigned")}</option>
+                      {PRESET_TTS_VOICES.map((v) => (
+                        <option key={v} value={v}>
+                          {v}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
 
-              <label className="inline" style={{ flex: 1 }}>
-                <span>{t("audioStyleLabel")}</span>
-                <input
-                  value={voice?.stylePrompt ?? ""}
-                  disabled={!voice}
-                  aria-label={`${t("audioStyleLabel")}: ${char.name}`}
-                  placeholder={t("audioStylePlaceholder")}
-                  onChange={(e) => void updateCharacterVoice(char.id, { stylePrompt: e.target.value })}
-                />
-              </label>
+                  <label className="inline">
+                    <span>{t("audioPaceLabel")}</span>
+                    <select
+                      aria-label={`${t("audioPaceLabel")}: ${char.name}`}
+                      value={voice?.pace ?? "normal"}
+                      disabled={!voice?.voiceName.trim()}
+                      onChange={(e) => void updateCharacterVoice(char.id, { pace: e.target.value as SpeakingPace })}
+                    >
+                      <option value="slow">{t("audioPaceSlow")}</option>
+                      <option value="normal">{t("audioPaceNormal")}</option>
+                      <option value="fast">{t("audioPaceFast")}</option>
+                    </select>
+                  </label>
+
+                  <label className="inline" style={{ flex: 1 }}>
+                    <span>{t("audioStyleLabel")}</span>
+                    <input
+                      value={voice?.stylePrompt ?? ""}
+                      disabled={!voice?.voiceName.trim()}
+                      aria-label={`${t("audioStyleLabel")}: ${char.name}`}
+                      placeholder={t("audioStylePlaceholder")}
+                      onChange={(e) => void updateCharacterVoice(char.id, { stylePrompt: e.target.value })}
+                    />
+                  </label>
+                </>
+              ) : (
+                <>
+                  <label className="inline">
+                    <span>{t("piperVoiceSelectLabel")}</span>
+                    <select
+                      aria-label={`${t("piperVoiceSelectLabel")}: ${char.name}`}
+                      value={selectedPiperId}
+                      onChange={(e) => void updateCharacterVoice(char.id, { engine: "piper", piperModelId: e.target.value })}
+                    >
+                      <option value="">{t("audioVoiceUnassigned")}</option>
+                      {PIPER_VOICE_CATALOG.map((m) => {
+                        const label = piperModelLabel(m.id, t);
+                        const ready = piperModelIds.has(m.id);
+                        return (
+                          <option key={m.id} value={m.id}>
+                            {ready ? label : `${label} (${t("piperModelNotInstalled")})`}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+
+                  <label className="inline">
+                    <span>{t("piperSpeedLabel")}</span>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={2.0}
+                      step={0.1}
+                      style={{ width: 110 }}
+                      aria-label={`${t("piperSpeedLabel")}: ${char.name}`}
+                      value={piperSpeed}
+                      onChange={(e) =>
+                        void updateCharacterVoice(char.id, {
+                          engine: "piper",
+                          piperSpeed: normalizePiperSpeed(Number(e.target.value)),
+                        })
+                      }
+                    />
+                    <span className="muted small">{piperSpeed.toFixed(1)}×</span>
+                  </label>
+                </>
+              )}
             </div>
+
+            {engine === "piper" && !piperInstalled && (
+              <small className="muted">{t("piperSetupHint")}</small>
+            )}
+            {engine === "piper" && piperInstalled && selectedPiperId && !piperModelIds.has(selectedPiperId) && (
+              <small className="muted">{t("piperModelNotDownloadedHint")}</small>
+            )}
 
             {previewUrl && (
               <audio controls src={previewUrl} aria-label={`${t("audioPreviewBtn")}: ${char.name}`} style={{ width: "100%" }} />
