@@ -210,8 +210,29 @@ jobs:
             install_name_tool -id "@rpath/$(basename "$d")" "$d" || true
           done
 
-          # Include licenses and exact source provenance
-          cp piper-src/COPYING dist/piper-pkg/LICENSE-PIPER-GPL-3.0.txt 2>/dev/null || cp piper-src/LICENSE* dist/piper-pkg/ || true
+          # Include exact license texts from the actual built sources & libraries
+          PIPER_LICENSE=$(find "$PWD/piper-src" -maxdepth 1 \( -name "COPYING" -o -name "LICENSE*" \) | head -n 1)
+          test -s "$PIPER_LICENSE"
+          cp "$PIPER_LICENSE" dist/piper-pkg/LICENSE-PIPER-GPL-3.0.txt
+
+          ESPEAK_LICENSE=$(find "$PWD/piper-src/libpiper/build/espeak_ng/src/espeak_ng_external" -maxdepth 1 \( -name "COPYING" -o -name "LICENSE*" \) | head -n 1)
+          test -s "$ESPEAK_LICENSE"
+          cp "$ESPEAK_LICENSE" dist/piper-pkg/LICENSE-ESPEAK-NG-GPL-3.0.txt
+
+          ORT_LICENSE=$(find "$PWD/piper-src/libpiper/lib" -maxdepth 2 \( -name "LICENSE" -o -name "LICENSE.txt" \) | head -n 1)
+          test -s "$ORT_LICENSE"
+          cp "$ORT_LICENSE" dist/piper-pkg/LICENSE-ONNX-RUNTIME-MIT.txt
+
+          ORT_NOTICES=$(find "$PWD/piper-src/libpiper/lib" -maxdepth 2 -name "ThirdPartyNotices.txt" | head -n 1 || true)
+          if [ -n "$ORT_NOTICES" ] && [ -s "$ORT_NOTICES" ]; then
+            cp "$ORT_NOTICES" dist/piper-pkg/THIRD-PARTY-NOTICES-ONNX-RUNTIME.txt
+          fi
+
+          # Verify all required license files are present and non-empty
+          test -s dist/piper-pkg/LICENSE-PIPER-GPL-3.0.txt
+          test -s dist/piper-pkg/LICENSE-ESPEAK-NG-GPL-3.0.txt
+          test -s dist/piper-pkg/LICENSE-ONNX-RUNTIME-MIT.txt
+
           cp SOURCE_COMMIT.txt dist/piper-pkg/SOURCE_COMMIT.txt
           echo "${{ github.event.inputs.piper_ref }}" > dist/piper-pkg/VERSION
 
@@ -247,9 +268,14 @@ jobs:
           tag_name: ${{ github.event.inputs.release_tag }}
           name: "Piper macOS ARM64 (${{ github.event.inputs.release_tag }})"
           body: |
-            Reproducible macOS ARM64 native CLI build from official `OHF-Voice/piper1-gpl` (GPL-3.0-or-later).
-            Includes `piper` CLI, `libpiper.dylib`, `libonnxruntime.dylib` (MIT), `espeak-ng-data` (GPL-3.0), licenses, and `SHA256SUMS.txt`.
+            Reproducible macOS ARM64 native CLI build from official `OHF-Voice/piper1-gpl` (`${{ github.event.inputs.piper_ref }}`).
             Distributed separately from the Roblox Story Studio DMG.
+
+            Included components and licenses:
+            - `piper` CLI & `libpiper.dylib` — `OHF-Voice/piper1-gpl` (GPL-3.0-or-later, `LICENSE-PIPER-GPL-3.0.txt`)
+            - `espeak-ng` (static) & `espeak-ng-data/` — `espeak-ng/espeak-ng` (GPL-3.0-or-later, `LICENSE-ESPEAK-NG-GPL-3.0.txt`)
+            - `libonnxruntime.dylib` — `microsoft/onnxruntime` (MIT, `LICENSE-ONNX-RUNTIME-MIT.txt`)
+            - Provenance & integrity: `VERSION`, `SOURCE_COMMIT.txt`, `SHA256SUMS.txt`
           files: |
             out/piper-macos-arm64.tar.gz
             out/SHA256SUMS.txt
