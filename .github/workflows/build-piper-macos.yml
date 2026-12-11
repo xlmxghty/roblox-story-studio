@@ -6,7 +6,7 @@ on:
       piper_ref:
         description: "Official OHF-Voice/piper1-gpl git ref (tag or commit)"
         required: true
-        default: "main"
+        default: "v1.9.0"
       release_tag:
         description: "Optional GitHub Release tag (leave empty for artifact only — do not publish without approval)"
         required: false
@@ -108,7 +108,8 @@ jobs:
             for (int i = 1; i < argc; ++i) {
               std::string arg = argv[i];
               if (arg == "--version") {
-                std::cout << "piper-cli (OHF-Voice/piper1-gpl libpiper)\n";
+                const char *ver = piper_version();
+                std::cout << (ver && *ver ? ver : "unknown") << "\n";
                 return 0;
               } else if (arg == "--model" && i + 1 < argc) {
                 model_path = argv[++i];
@@ -160,6 +161,11 @@ jobs:
             piper_audio_chunk chunk{};
             while (true) {
               int rc = piper_synthesize_next(synth, &chunk);
+              if (rc < 0 || (rc != PIPER_OK && rc != PIPER_DONE)) {
+                std::cerr << "piper_synthesize_next failed with code " << rc << "\n";
+                piper_free(synth);
+                return 6;
+              }
               if (chunk.sample_rate > 0) sample_rate = static_cast<uint32_t>(chunk.sample_rate);
               if (chunk.samples && chunk.num_samples > 0) {
                 pcm.reserve(pcm.size() + chunk.num_samples);
@@ -169,11 +175,6 @@ jobs:
                 }
               }
               if (rc == PIPER_DONE) break;
-              if (rc != PIPER_OK) {
-                std::cerr << "piper_synthesize_next failed with code " << rc << "\n";
-                piper_free(synth);
-                return 6;
-              }
             }
 
             piper_free(synth);
@@ -221,7 +222,9 @@ jobs:
           # Smoke test the packaged CLI directly before archiving
           file dist/piper-pkg/piper
           otool -L dist/piper-pkg/piper
-          ./dist/piper-pkg/piper --version
+          CLI_VER=$(./dist/piper-pkg/piper --version)
+          echo "Packaged piper --version: $CLI_VER"
+          test -n "$CLI_VER" && test "$CLI_VER" != "unknown"
 
           mkdir -p out
           tar -czf out/piper-macos-arm64.tar.gz -C dist/piper-pkg .
