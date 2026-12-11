@@ -39,7 +39,7 @@ export function PiperModelsPanel(props: {
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (preserveError = false) => {
     if (!piper) {
       const missing: PiperInstallStatus = { installed: false };
       setEngineStatus(missing);
@@ -48,7 +48,7 @@ export function PiperModelsPanel(props: {
       return;
     }
     setCheckFailed(false);
-    setErrorMsg(null);
+    if (!preserveError) setErrorMsg(null);
     try {
       const [st, models] = await Promise.all([piper.checkStatus(), piper.listInstalledModels()]);
       const map = new Map(models.map((m) => [m.modelId, m]));
@@ -93,7 +93,7 @@ export function PiperModelsPanel(props: {
       } else {
         setErrorMsg(err(e));
       }
-      await refresh();
+      await refresh(true);
     } finally {
       setInstallingEngine(false);
     }
@@ -135,7 +135,7 @@ export function PiperModelsPanel(props: {
       } else {
         setErrorMsg(err(e));
       }
-      await refresh();
+      await refresh(true);
     } finally {
       setDownloadingId(null);
       setProgress(null);

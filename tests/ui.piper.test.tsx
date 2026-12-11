@@ -283,7 +283,7 @@ describe("UI: Stage P3 — Piper manager & per-character TTS engine selection", 
     expect(screen.getByLabelText("Speed: Mark")).toBeTruthy();
   });
 
-  it("P4.2: displays Update available badge and Update button for legacy v1.0.0 model and upgrades safely on click", async () => {
+  it("P4.2: displays Update available badge and Update button for legacy v1.0.0 model, keeps it on failed upgrade, and upgrades safely on click", async () => {
     const user = userEvent.setup();
     const p = fakePlatform(tempRoot());
     p.piperInstalled = true;
@@ -296,6 +296,20 @@ describe("UI: Stage P3 — Piper manager & per-character TTS engine selection", 
       revision: PIPER_LEGACY_REVISION,
       updateAvailable: true,
     });
+    // Fail the first upgrade attempt (checksum mismatch) to verify the legacy model is preserved,
+    // then allow the second attempt to succeed.
+    let upgradeAttempt = 0;
+    const origDownload = p.piper!.downloadModel.bind(p.piper);
+    p.piper = {
+      ...p.piper!,
+      async downloadModel(modelId, onProgress) {
+        upgradeAttempt++;
+        if (upgradeAttempt === 1) {
+          throw new PiperError("invalid_model", "Pinned ONNX SHA-256 mismatch");
+        }
+        return origDownload(modelId, onProgress);
+      },
+    };
     await seedProjectWithThreeChars(p);
 
     mount(p, "ru");
@@ -304,16 +318,28 @@ describe("UI: Stage P3 — Piper manager & per-character TTS engine selection", 
 
     const panel = await screen.findByTestId("piper-panel");
     const dmitriRow = within(panel).getByTestId("piper-model-ru_RU-dmitri-medium");
-    expect(within(dmitriRow).getByText("Установлена")).toBeTruthy();
+    // Wait for PiperModelsPanel's async refresh() (checkStatus + listInstalledModels) to complete.
+    expect(await within(dmitriRow).findByText("Установлена")).toBeTruthy();
     expect(within(dmitriRow).getByText("Доступно обновление")).toBeTruthy();
     expect(within(dmitriRow).getByText(/CC0 · CC BY 4\.0/)).toBeTruthy();
+    expect(within(dmitriRow).getByRole("button", { name: "Обновить" })).toBeTruthy();
+    expect(within(dmitriRow).queryByRole("button", { name: "Скачать" })).toBeNull();
 
-    // Clicking Update upgrades to the pinned revision and clears the update badge
+    // Failed upgrade must NOT delete or overwrite the existing legacy v1.0.0 model.
+    await user.click(within(dmitriRow).getByRole("button", { name: "Обновить" }));
+    expect(await within(panel).findByRole("alert")).toBeTruthy();
+    expect(await within(dmitriRow).findByText("Установлена")).toBeTruthy();
+    expect(within(dmitriRow).getByText("Доступно обновление")).toBeTruthy();
+    expect(p.piperModels.get("ru_RU-dmitri-medium")?.revision).toBe(PIPER_LEGACY_REVISION);
+    expect(p.piperModels.get("ru_RU-dmitri-medium")?.bytes).toBe(63_201_294);
+
+    // Second click succeeds: upgrades to the pinned revision and clears the update badge.
     await user.click(within(dmitriRow).getByRole("button", { name: "Обновить" }));
     await waitFor(() => {
       expect(within(dmitriRow).queryByText("Доступно обновление")).toBeNull();
       expect(within(dmitriRow).queryByRole("button", { name: "Обновить" })).toBeNull();
     });
+    expect(within(dmitriRow).getByText("Установлена")).toBeTruthy();
     expect(p.piperModels.get("ru_RU-dmitri-medium")?.revision).toBe(PIPER_VOICES_REVISION);
     expect(p.piperModels.get("ru_RU-dmitri-medium")?.bytes).toBe(63_221_984);
   });
