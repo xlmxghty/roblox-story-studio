@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AnalysisBuilder } from "../src/core/analysis/builder";
 import { createDefaultAudioManifest, synthesizeLine } from "../src/core/audio/engine";
+import { PIPER_LEGACY_REVISION, PIPER_VOICES_REVISION } from "../src/core/audio/piperCatalog";
 import {
   DEFAULT_TTS_MODEL,
   PiperError,
@@ -187,5 +188,122 @@ describe("Stage P2: Piper backend contract, model lifecycle, errors, and Gemini 
     expect(gemRes.entry.engine).toBe("gemini");
     expect(gemRes.entry.model).toBe(DEFAULT_TTS_MODEL);
     expect(p.ttsCalls).toHaveLength(1);
+  });
+
+  it("P4.2: recognizes legacy v1.0.0 models as valid, preserves them on failed/cancelled upgrade, upgrades cleanly, and enforces Piper >= 1.5.0", async () => {
+    const root = tempDir();
+    const p = fakePlatform(root);
+    await p.secrets.set("gemini_api_key", "test-key");
+    const { repo, proj, analysis, manifest, lPiper } = await seedProject(root);
+    const piper = p.piper!;
+    await piper.installEngine();
+
+    // Seed a legacy v1.0.0 installed model (old size 63_201_294)
+    p.piperModels.set("ru_RU-dmitri-medium", {
+      modelId: "ru_RU-dmitri-medium",
+      onnxPath: "/mock/piper/models/ru_RU-dmitri-medium/ru_RU-dmitri-medium.onnx",
+      configPath: "/mock/piper/models/ru_RU-dmitri-medium/ru_RU-dmitri-medium.onnx.json",
+      modelCardPath: "/mock/piper/models/ru_RU-dmitri-medium/MODEL_CARD",
+      bytes: 63_201_294,
+      revision: PIPER_LEGACY_REVISION,
+      updateAvailable: true,
+    });
+
+    // Legacy model (without `piper_version` field) is detected with updateAvailable=true
+    // and successfully synthesizes on Piper 1.9.0 without calling Gemini.
+    const listedLegacy = await piper.listInstalledModels();
+    expect(listedLegacy).toHaveLength(1);
+    expect(listedLegacy[0]?.revision).toBe(PIPER_LEGACY_REVISION);
+    expect(listedLegacy[0]?.updateAvailable).toBe(true);
+
+    p.piperVersion = "1.9.0";
+    p.piperAnswers.push(fakeWav(1.0, 22050));
+    const legacySynth = await synthesizeLine({
+      dir: proj.dir,
+      analysis,
+      lineId: lPiper.id,
+      manifest,
+      repo,
+      fs: nodeFs,
+      transport: p.tts,
+      piper,
+    });
+    expect(legacySynth.entry.engine).toBe("piper");
+    const wavPath = path.join(proj.dir, legacySynth.entry.file);
+    expect(await nodeFs.exists(wavPath)).toBe(true);
+    expect(p.ttsCalls).toHaveLength(0);
+
+    // Even a legacy model is rejected on an incompatible engine (< 1.0.0) without falling back
+    // to Gemini and without deleting the already generated WAV file.
+    p.piperVersion = "0.9.0";
+    await expect(
+      synthesizeLine({
+        dir: proj.dir,
+        analysis,
+        lineId: lPiper.id,
+        manifest: legacySynth.manifest,
+        repo,
+        fs: nodeFs,
+        transport: p.tts,
+        piper,
+        force: true,
+      }),
+    ).rejects.toMatchObject({ name: "PiperError", code: "process_failed" });
+    expect(p.ttsCalls).toHaveLength(0);
+    expect(await nodeFs.exists(wavPath)).toBe(true);
+    p.piperVersion = "1.9.0";
+
+    // Cancelling an upgrade must NOT delete or overwrite the legacy v1.0.0 model
+    await expect(
+      piper.downloadModel("ru_RU-dmitri-medium", () => {
+        void piper.cancelDownload();
+      }),
+    ).rejects.toBeInstanceOf(PiperError);
+    const afterCancel = await piper.listInstalledModels();
+    expect(afterCancel[0]?.revision).toBe(PIPER_LEGACY_REVISION);
+    expect(afterCancel[0]?.bytes).toBe(63_201_294);
+    expect(afterCancel[0]?.updateAvailable).toBe(true);
+
+    // Explicit upgrade downloads the new pinned revision (63_221_984 bytes, updateAvailable=false)
+    const upgraded = await piper.downloadModel("ru_RU-dmitri-medium");
+    expect(upgraded.revision).toBe(PIPER_VOICES_REVISION);
+    expect(upgraded.bytes).toBe(63_221_984);
+    expect(upgraded.updateAvailable).toBe(false);
+
+    // New revision (piper_version: 1.5.0) is rejected on Piper 1.4.9 without falling back to Gemini
+    // and without deleting the existing WAV file.
+    p.piperVersion = "1.4.9";
+    await expect(
+      synthesizeLine({
+        dir: proj.dir,
+        analysis,
+        lineId: lPiper.id,
+        manifest: legacySynth.manifest,
+        repo,
+        fs: nodeFs,
+        transport: p.tts,
+        piper,
+        force: true,
+      }),
+    ).rejects.toMatchObject({ name: "PiperError", code: "process_failed" });
+    expect(p.ttsCalls).toHaveLength(0);
+    expect(await nodeFs.exists(wavPath)).toBe(true);
+
+    // With Piper 1.9.0 synthesis succeeds
+    p.piperVersion = "1.9.0";
+    p.piperAnswers.push(fakeWav(1.1, 22050));
+    const newSynth = await synthesizeLine({
+      dir: proj.dir,
+      analysis,
+      lineId: lPiper.id,
+      manifest,
+      repo,
+      fs: nodeFs,
+      transport: p.tts,
+      piper,
+      force: true,
+    });
+    expect(newSynth.entry.engine).toBe("piper");
+    expect(p.ttsCalls).toHaveLength(0);
   });
 });

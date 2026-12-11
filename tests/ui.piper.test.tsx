@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { App } from "../src/app/App";
 import { AppProvider } from "../src/app/context";
 import { AnalysisBuilder } from "../src/core/analysis/builder";
+import { PIPER_LEGACY_REVISION, PIPER_VOICES_REVISION } from "../src/core/audio/piperCatalog";
 import { PiperError } from "../src/core/audio/types";
 import { encodePcmToWav } from "../src/core/audio/wav";
 import { ProjectRepository } from "../src/core/repository";
@@ -280,5 +281,40 @@ describe("UI: Stage P3 — Piper manager & per-character TTS engine selection", 
     await user.selectOptions(markEngine, "piper");
     expect(screen.getByLabelText("Piper voice: Mark")).toBeTruthy();
     expect(screen.getByLabelText("Speed: Mark")).toBeTruthy();
+  });
+
+  it("P4.2: displays Update available badge and Update button for legacy v1.0.0 model and upgrades safely on click", async () => {
+    const user = userEvent.setup();
+    const p = fakePlatform(tempRoot());
+    p.piperInstalled = true;
+    p.piperModels.set("ru_RU-dmitri-medium", {
+      modelId: "ru_RU-dmitri-medium",
+      onnxPath: "/mock/piper/models/ru_RU-dmitri-medium/ru_RU-dmitri-medium.onnx",
+      configPath: "/mock/piper/models/ru_RU-dmitri-medium/ru_RU-dmitri-medium.onnx.json",
+      modelCardPath: "/mock/piper/models/ru_RU-dmitri-medium/MODEL_CARD",
+      bytes: 63_201_294,
+      revision: PIPER_LEGACY_REVISION,
+      updateAvailable: true,
+    });
+    await seedProjectWithThreeChars(p);
+
+    mount(p, "ru");
+    await user.click(await screen.findByRole("button", { name: "PiperTestProject" }));
+    await user.click(await screen.findByRole("tab", { name: "Озвучка" }));
+
+    const panel = await screen.findByTestId("piper-panel");
+    const dmitriRow = within(panel).getByTestId("piper-model-ru_RU-dmitri-medium");
+    expect(within(dmitriRow).getByText("Установлена")).toBeTruthy();
+    expect(within(dmitriRow).getByText("Доступно обновление")).toBeTruthy();
+    expect(within(dmitriRow).getByText(/CC0 · CC BY 4\.0/)).toBeTruthy();
+
+    // Clicking Update upgrades to the pinned revision and clears the update badge
+    await user.click(within(dmitriRow).getByRole("button", { name: "Обновить" }));
+    await waitFor(() => {
+      expect(within(dmitriRow).queryByText("Доступно обновление")).toBeNull();
+      expect(within(dmitriRow).queryByRole("button", { name: "Обновить" })).toBeNull();
+    });
+    expect(p.piperModels.get("ru_RU-dmitri-medium")?.revision).toBe(PIPER_VOICES_REVISION);
+    expect(p.piperModels.get("ru_RU-dmitri-medium")?.bytes).toBe(63_221_984);
   });
 });

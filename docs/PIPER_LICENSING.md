@@ -27,16 +27,24 @@
 
 ---
 
-## 2. Русские голосовые модели (первый этап)
+## 2. Русские голосовые модели (ревизия `b955d4c0b44d917ff51af8cd5710545f874ccc54`)
 
-Модели **не встраиваются** в DMG и загружаются пользователем напрямую с официального репозитория Hugging Face `rhasspy/piper-voices` (тег `v1.0.0`). При загрузке сохраняются все три файла: `.onnx`, `.onnx.json` и `MODEL_CARD`, а их целостность проверяется по официальным `size_bytes` и `md5_digest` из `rhasspy/piper-voices/v1.0.0/voices.json` + локальному `SHA-256` в `meta.json`.
+Модели **не встраиваются** в DMG и загружаются пользователем напрямую с официального репозитория Hugging Face `rhasspy/piper-voices` (зафиксированный commit `b955d4c0b44d917ff51af8cd5710545f874ccc54`, без использования плавающей ветки `main`). Требуется Piper версии **1.5.0 или выше** (в приложении используется `v1.9.0`).
 
-| Модель | Датасет | Лицензия датасета | Коммерческое использование | Статус в каталоге |
-|---|---|---|---|---|
-| `ru_RU-dmitri-medium` | `OHF-Voice/voice-datasets` | **CC0** (Public Domain) | Разрешено | Включена |
-| `ru_RU-denis-medium` | `NabuCasa/voice-datasets` | **CC0** (Public Domain) | Разрешено | Включена |
-| `ru_RU-irina-medium` | `RHVoice/RHVoice` | **Unknown** (не подтверждена) | Не подтверждено | **Исключена** |
-| `ru_RU-ruslan-medium` | RUSLAN corpus | **CC BY-NC-SA 4.0** (Non-Commercial) | Запрещено (NC) | **Исключена** |
+При загрузке сохраняются все три файла: `.onnx`, `.onnx.json` и `MODEL_CARD`, а их целостность проверяется по официальным `size_bytes` и `md5_digest` из `voices.json` + закреплённому `SHA-256` для `.onnx` и локальным `SHA-256` в `meta.json`. Ранее установленные модели ревизии `v1.0.0` не удаляются автоматически и остаются работоспособными до явного обновления пользователем.
+
+| Модель | Русский датасет | Базовый checkpoint | Лицензии | Требуемая версия Piper | Статус в каталоге |
+|---|---|---|---|---|---|
+| `ru_RU-dmitri-medium` | `OHF-Voice/voice-datasets` (**CC0**) | `hifi_tts_92` — NVIDIA Hi-Fi TTS, Reader 92 / Cori Samuel (**CC BY 4.0**) | **CC0** (датасет) + **CC BY 4.0** (база) | `>= 1.5.0` | Включена (требует атрибуции CC BY 4.0) |
+| `ru_RU-denis-medium` | `OHF-Voice/voice-datasets` (**CC0**) | `rdh` (`nl_BE`, фламандский диктор, **CC0**) | **CC0** | `>= 1.5.0` | Включена |
+| `ru_RU-irina-medium` | `RHVoice/RHVoice` | — | **Unknown** (не подтверждена) | — | **Исключена** |
+| `ru_RU-ruslan-medium` | RUSLAN corpus | — | **CC BY-NC-SA 4.0** (Non-Commercial) | — | **Исключена** |
+
+### Атрибуция CC BY 4.0 для `ru_RU-dmitri-medium`
+
+> `ru_RU-dmitri-medium` (Piper voice model from `rhasspy/piper-voices`, commit `b955d4c0b44d917ff51af8cd5710545f874ccc54`): Russian voice dataset from Open Home Foundation (`OHF-Voice/voice-datasets`, CC0). Finetuned from the `hifi_tts_92` base model derived from the NVIDIA Hi-Fi Multi-Speaker English TTS Dataset (Reader 92, Cori Samuel), licensed under Creative Commons Attribution 4.0 International (CC BY 4.0, https://creativecommons.org/licenses/by/4.0/).
+
+> **Примечание:** сведения выше отражают лицензии, указанные в официальных `MODEL_CARD` и репозиториях авторов. Данный документ не является юридической консультацией.
 
 ---
 

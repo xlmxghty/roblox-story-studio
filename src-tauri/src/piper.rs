@@ -35,12 +35,17 @@ const ENGINE_ARCHIVE_URL: &str =
 const ENGINE_CHECKSUMS_URL: &str =
     "https://github.com/xlmxghty/roblox-story-studio/releases/download/piper-macos-arm64-v1/SHA256SUMS.txt";
 
-/// Official Rhasspy Piper voices registry pinned to v1.0.0 (contains authoritative `size_bytes` and `md5_digest`).
+/// Official Rhasspy Piper voices registry pinned to immutable commit (2026-12-10).
+/// Never use floating `main`.
+const OFFICIAL_MODELS_REVISION: &str = "b955d4c0b44d917ff51af8cd5710545f874ccc54";
+const LEGACY_MODELS_REVISION: &str = "v1.0.0";
+const LEGACY_MIN_PIPER_VERSION: &str = "1.0.0";
 const OFFICIAL_VOICES_JSON_URL: &str =
-    "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/voices.json";
+    "https://huggingface.co/rhasspy/piper-voices/resolve/b955d4c0b44d917ff51af8cd5710545f874ccc54/voices.json";
 
 struct ModelSpec {
     id: &'static str,
+    revision: &'static str,
     onnx_rel: &'static str,
     config_rel: &'static str,
     model_card_rel: &'static str,
@@ -48,29 +53,54 @@ struct ModelSpec {
     config_url: &'static str,
     model_card_url: &'static str,
     expected_onnx_bytes: u64,
+    expected_onnx_md5: &'static str,
+    expected_onnx_sha256: &'static str,
+    expected_config_bytes: u64,
+    expected_config_md5: &'static str,
+    expected_model_card_bytes: u64,
+    expected_model_card_md5: &'static str,
+    min_piper_version: &'static str,
 }
 
-/// Strictly approved Stage P1/P2 catalog (CC0 Russian voices only, pinned to rhasspy/piper-voices v1.0.0).
+/// Strictly approved Stage P4.2 catalog (Russian voices pinned to immutable commit b955d4c0...).
+/// - ru_RU-dmitri-medium: Russian dataset CC0 (OHF-Voice/voice-datasets), base hifi_tts_92 (CC BY 4.0).
+/// - ru_RU-denis-medium: Russian dataset CC0 (OHF-Voice/voice-datasets), base rdh (CC0).
 const APPROVED_MODELS: &[ModelSpec] = &[
     ModelSpec {
         id: "ru_RU-dmitri-medium",
+        revision: OFFICIAL_MODELS_REVISION,
         onnx_rel: "ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium.onnx",
         config_rel: "ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium.onnx.json",
         model_card_rel: "ru/ru_RU/dmitri/medium/MODEL_CARD",
-        onnx_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium.onnx",
-        config_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium.onnx.json",
-        model_card_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/ru/ru_RU/dmitri/medium/MODEL_CARD",
-        expected_onnx_bytes: 63_201_294,
+        onnx_url: "https://huggingface.co/rhasspy/piper-voices/resolve/b955d4c0b44d917ff51af8cd5710545f874ccc54/ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium.onnx",
+        config_url: "https://huggingface.co/rhasspy/piper-voices/resolve/b955d4c0b44d917ff51af8cd5710545f874ccc54/ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium.onnx.json",
+        model_card_url: "https://huggingface.co/rhasspy/piper-voices/resolve/b955d4c0b44d917ff51af8cd5710545f874ccc54/ru/ru_RU/dmitri/medium/MODEL_CARD",
+        expected_onnx_bytes: 63_221_984,
+        expected_onnx_md5: "3f68914893fb107c454fd05e80196981",
+        expected_onnx_sha256: "9ed9941bac7373f2ec1be36627e0e71a349a59ca5522d4363fd50701db05193a",
+        expected_config_bytes: 6_197,
+        expected_config_md5: "7ba9b8c1470022d238b09c997bd46a9f",
+        expected_model_card_bytes: 454,
+        expected_model_card_md5: "970ea746486a886c50e303322cfc6b98",
+        min_piper_version: "1.5.0",
     },
     ModelSpec {
         id: "ru_RU-denis-medium",
+        revision: OFFICIAL_MODELS_REVISION,
         onnx_rel: "ru/ru_RU/denis/medium/ru_RU-denis-medium.onnx",
         config_rel: "ru/ru_RU/denis/medium/ru_RU-denis-medium.onnx.json",
         model_card_rel: "ru/ru_RU/denis/medium/MODEL_CARD",
-        onnx_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/ru/ru_RU/denis/medium/ru_RU-denis-medium.onnx",
-        config_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/ru/ru_RU/denis/medium/ru_RU-denis-medium.onnx.json",
-        model_card_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/ru/ru_RU/denis/medium/MODEL_CARD",
-        expected_onnx_bytes: 63_201_294,
+        onnx_url: "https://huggingface.co/rhasspy/piper-voices/resolve/b955d4c0b44d917ff51af8cd5710545f874ccc54/ru/ru_RU/denis/medium/ru_RU-denis-medium.onnx",
+        config_url: "https://huggingface.co/rhasspy/piper-voices/resolve/b955d4c0b44d917ff51af8cd5710545f874ccc54/ru/ru_RU/denis/medium/ru_RU-denis-medium.onnx.json",
+        model_card_url: "https://huggingface.co/rhasspy/piper-voices/resolve/b955d4c0b44d917ff51af8cd5710545f874ccc54/ru/ru_RU/denis/medium/MODEL_CARD",
+        expected_onnx_bytes: 63_221_984,
+        expected_onnx_md5: "0fdddcfaf23c01e9804bab8004e7d725",
+        expected_onnx_sha256: "879bc365cb14d1380e3f5ed6044162ccf54c99f6161871569b7f830aec3ce841",
+        expected_config_bytes: 6_196,
+        expected_config_md5: "f4932d114829349b68007cbf4ee5147e",
+        expected_model_card_bytes: 418,
+        expected_model_card_md5: "73e83feade9efaf4a342c62c0d84cae0",
+        min_piper_version: "1.5.0",
     },
 ];
 
@@ -105,6 +135,8 @@ struct EngineMeta {
 #[serde(rename_all = "camelCase")]
 struct ModelMeta {
     model_id: String,
+    #[serde(default)]
+    revision: Option<String>,
     onnx_sha256: String,
     config_sha256: String,
     model_card_sha256: String,
@@ -122,6 +154,8 @@ pub struct PiperInstalledModel {
     pub config_path: String,
     pub model_card_path: Option<String>,
     pub bytes: u64,
+    pub revision: Option<String>,
+    pub update_available: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -227,8 +261,75 @@ fn is_hex_len(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Parses a semantic version like "1.9.0", "v1.9.0", or "piper 1.5.0" into (major, minor, patch).
+fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
+    for token in raw.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.')) {
+        let trimmed = token.trim_start_matches(['v', 'V']);
+        let mut parts = trimmed.split('.');
+        let major = parts.next()?.parse::<u32>().ok();
+        let minor = parts.next().and_then(|p| p.parse::<u32>().ok());
+        let patch = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+        if let (Some(ma), Some(mi)) = (major, minor) {
+            return Some((ma, mi, patch));
+        }
+    }
+    None
+}
+
+fn is_version_at_least(actual: &str, required: &str) -> bool {
+    match (parse_semver(actual), parse_semver(required)) {
+        (Some(a), Some(r)) => a >= r,
+        _ => false,
+    }
+}
+
+/// Reads optional `piper_version` requirement from a model's `.onnx.json` configuration file.
+fn read_model_min_piper_version(config_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(config_path).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    val.get("piper_version")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolves the minimum Piper engine version required by an installed model and verifies that
+/// the installed engine satisfies it. Never skips checking the installed engine version:
+/// - New pinned revision (`!update_available`): uses `piper_version` from config or `spec.min_piper_version` ("1.5.0").
+/// - Legacy verified revision (`v1.0.0`): uses `piper_version` from config (e.g. "1.0.0") or falls back to
+///   `LEGACY_MIN_PIPER_VERSION` ("1.0.0") when `piper_version` is absent, so legacy models work on Piper 1.9.0
+///   while incompatible/unrecognized engines are still rejected.
+fn check_model_engine_compatibility(
+    spec: &ModelSpec,
+    installed_model: &PiperInstalledModel,
+    config_path: &Path,
+    engine_version: Option<&str>,
+) -> Result<(), PiperCmdError> {
+    let required_version = read_model_min_piper_version(config_path).unwrap_or_else(|| {
+        if installed_model.update_available {
+            LEGACY_MIN_PIPER_VERSION.to_string()
+        } else {
+            spec.min_piper_version.to_string()
+        }
+    });
+    let actual_ver = engine_version.unwrap_or("").trim();
+    if !is_version_at_least(actual_ver, &required_version) {
+        return Err(fail(
+            "process_failed",
+            format!(
+                "Model '{}' requires Piper {} or newer (installed: {}). Please reinstall Piper.",
+                spec.id,
+                required_version,
+                if actual_ver.is_empty() { "unknown" } else { actual_ver }
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Fetches authoritative `size_bytes` and `md5_digest` for `.onnx`, `.onnx.json`, and `MODEL_CARD`
-/// from the official `rhasspy/piper-voices` v1.0.0 `voices.json` registry.
+/// from the official `rhasspy/piper-voices` pinned revision `voices.json` registry and cross-checks
+/// them against the pinned `ModelSpec` constants.
 async fn fetch_official_model_digests(
     client: &reqwest::Client,
     spec: &ModelSpec,
@@ -275,14 +376,35 @@ async fn fetch_official_model_digests(
     };
 
     let onnx = parse_entry(spec.onnx_rel)?;
-    if onnx.size_bytes != spec.expected_onnx_bytes {
+    if onnx.size_bytes != spec.expected_onnx_bytes || onnx.md5_digest != spec.expected_onnx_md5 {
         return Err(fail(
             "invalid_model",
-            format!("Official voices.json ONNX size {} differs from expected {}", onnx.size_bytes, spec.expected_onnx_bytes),
+            format!(
+                "Official voices.json ONNX metadata ({} bytes, md5 {}) differs from pinned specification",
+                onnx.size_bytes, onnx.md5_digest
+            ),
         ));
     }
     let cfg = parse_entry(spec.config_rel)?;
+    if cfg.size_bytes != spec.expected_config_bytes || cfg.md5_digest != spec.expected_config_md5 {
+        return Err(fail(
+            "invalid_model",
+            format!(
+                "Official voices.json config metadata ({} bytes, md5 {}) differs from pinned specification",
+                cfg.size_bytes, cfg.md5_digest
+            ),
+        ));
+    }
     let card = parse_entry(spec.model_card_rel)?;
+    if card.size_bytes != spec.expected_model_card_bytes || card.md5_digest != spec.expected_model_card_md5 {
+        return Err(fail(
+            "invalid_model",
+            format!(
+                "Official voices.json MODEL_CARD metadata ({} bytes, md5 {}) differs from pinned specification",
+                card.size_bytes, card.md5_digest
+            ),
+        ));
+    }
     Ok((onnx, cfg, card))
 }
 
@@ -445,11 +567,10 @@ fn check_engine_inner(root: &Path) -> PiperInstallStatus {
     // Verify the native binary actually launches (catches missing libpiper.dylib / libonnxruntime.dylib / Gatekeeper).
     match Command::new(&bin).arg("--version").output() {
         Ok(out) if out.status.success() => {
-            if version.is_none() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !s.is_empty() {
-                    version = Some(s);
-                }
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            // Prefer the actual library version reported by `piper --version` (e.g. "1.9.0").
+            if parse_semver(&s).is_some() || (version.is_none() && !s.is_empty()) {
+                version = Some(s);
             }
         }
         Ok(out) => {
@@ -490,11 +611,13 @@ fn verify_installed_model(root: &Path, spec: &ModelSpec) -> Option<PiperInstalle
         return None;
     }
     let onnx_meta = fs::metadata(&onnx).ok()?;
-    if onnx_meta.len() != spec.expected_onnx_bytes {
-        return None;
-    }
     let raw_meta = fs::read_to_string(&meta_path).ok()?;
     let meta = serde_json::from_str::<ModelMeta>(&raw_meta).ok()?;
+    // Compare against the installed model's own recorded size and SHA-256 hashes so previously
+    // installed legacy (v1.0.0) models stay valid and usable until the user explicitly updates them.
+    if onnx_meta.len() == 0 || onnx_meta.len() != meta.onnx_bytes {
+        return None;
+    }
     if sha256_file(&onnx).ok().as_deref() != Some(meta.onnx_sha256.as_str()) {
         return None;
     }
@@ -505,12 +628,22 @@ fn verify_installed_model(root: &Path, spec: &ModelSpec) -> Option<PiperInstalle
         return None;
     }
 
+    let is_current = meta.onnx_sha256 == spec.expected_onnx_sha256
+        && meta.revision.as_deref() == Some(spec.revision);
+    let installed_revision = if is_current {
+        spec.revision.to_string()
+    } else {
+        meta.revision.unwrap_or_else(|| LEGACY_MODELS_REVISION.to_string())
+    };
+
     Some(PiperInstalledModel {
         model_id: spec.id.to_string(),
         onnx_path: onnx.to_string_lossy().to_string(),
         config_path: config.to_string_lossy().to_string(),
         model_card_path: Some(card.to_string_lossy().to_string()),
         bytes: onnx_meta.len(),
+        revision: Some(installed_revision),
+        update_available: !is_current,
     })
 }
 
@@ -705,9 +838,13 @@ pub async fn piper_download_model(
     let spec = find_spec(&model_id)?;
     let root = piper_root(&app)?;
 
-    // Never re-download an already installed and verified model.
+    // Never re-download if the pinned current revision is already installed and verified.
+    // If an older (v1.0.0) revision is installed, proceed with a safe staged upgrade that keeps the
+    // existing model intact until the new revision passes all MD5/SHA-256 checks.
     if let Some(existing) = verify_installed_model(&root, spec) {
-        return Ok(existing);
+        if !existing.update_available {
+            return Ok(existing);
+        }
     }
 
     rt.cancel_flag.store(false, Ordering::Relaxed);
@@ -757,6 +894,16 @@ pub async fn piper_download_model(
             emit_progress("onnx", d, t)
         })
         .await?;
+        if onnx_dl.sha256 != spec.expected_onnx_sha256 {
+            let _ = fs::remove_file(&onnx_part);
+            return Err(fail(
+                "invalid_model",
+                format!(
+                    "Pinned ONNX SHA-256 mismatch (expected {}, got {})",
+                    spec.expected_onnx_sha256, onnx_dl.sha256
+                ),
+            ));
+        }
 
         let cfg_dl = download_to_part(&client, spec.config_url, &cfg_part, Some(&exp_cfg), &rt.cancel_flag, |d, t| {
             emit_progress("config", d, t)
@@ -780,6 +927,7 @@ pub async fn piper_download_model(
 
         let meta = ModelMeta {
             model_id: spec.id.to_string(),
+            revision: Some(spec.revision.to_string()),
             onnx_sha256: onnx_dl.sha256,
             config_sha256: cfg_dl.sha256,
             model_card_sha256: card_dl.sha256,
@@ -794,18 +942,43 @@ pub async fn piper_download_model(
         )
         .map_err(|e| fail("io", e.to_string()))?;
 
-        // 5. Atomically swap stage dir into `piper/models/<model_id>/`.
+        // 5. Safely swap stage dir into `piper/models/<model_id>/` with automatic rollback if anything fails.
         let models_root = root.join("models");
         fs::create_dir_all(&models_root).map_err(|e| fail("io", e.to_string()))?;
         let final_dir = models_root.join(spec.id);
         ensure_within(&root, &final_dir)?;
-        if final_dir.exists() {
-            fs::remove_dir_all(&final_dir).map_err(|e| fail("io", e.to_string()))?;
-        }
-        fs::rename(&stage_dir, &final_dir).map_err(|e| fail("io", e.to_string()))?;
 
-        verify_installed_model(&root, spec)
-            .ok_or_else(|| fail("invalid_model", "Model verification failed after installation"))
+        let backup_dir = if final_dir.exists() {
+            let bak = models_root.join(format!("{}.bak-{}", spec.id, unique_nanos()));
+            ensure_within(&root, &bak)?;
+            fs::rename(&final_dir, &bak).map_err(|e| fail("io", e.to_string()))?;
+            Some(bak)
+        } else {
+            None
+        };
+
+        if let Err(e) = fs::rename(&stage_dir, &final_dir) {
+            if let Some(bak) = backup_dir {
+                let _ = fs::rename(&bak, &final_dir);
+            }
+            return Err(fail("io", format!("Failed to promote staged model: {e}")));
+        }
+
+        match verify_installed_model(&root, spec) {
+            Some(installed) if !installed.update_available => {
+                if let Some(bak) = backup_dir {
+                    let _ = fs::remove_dir_all(&bak);
+                }
+                Ok(installed)
+            }
+            _ => {
+                let _ = fs::remove_dir_all(&final_dir);
+                if let Some(bak) = backup_dir {
+                    let _ = fs::rename(&bak, &final_dir);
+                }
+                Err(fail("invalid_model", "Model verification failed after installation; previous version restored"))
+            }
+        }
     }
     .await;
 
@@ -872,10 +1045,13 @@ pub async fn piper_synthesize(
     let installed_model = verify_installed_model(&root, spec)
         .ok_or_else(|| fail("model_missing", format!("Piper model '{}' is not installed or corrupted", spec.id)))?;
 
+    let onnx_path = PathBuf::from(&installed_model.onnx_path);
+    let config_path = PathBuf::from(&installed_model.config_path);
+
+    check_model_engine_compatibility(spec, &installed_model, &config_path, status.version.as_deref())?;
+
     let bin_path = PathBuf::from(status.binary_path.unwrap());
     let espeak_dir = root.join("bin").join("espeak-ng-data");
-    let onnx_path = PathBuf::from(installed_model.onnx_path);
-    let config_path = PathBuf::from(installed_model.config_path);
     let tmp_dir = root.join("tmp");
     fs::create_dir_all(&tmp_dir).map_err(|e| fail("io", e.to_string()))?;
 
@@ -959,4 +1135,87 @@ pub async fn piper_synthesize(
     })
     .await
     .map_err(|e| fail("process_failed", format!("Piper worker failed: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_enforces_min_piper_version() {
+        assert_eq!(parse_semver("1.9.0"), Some((1, 9, 0)));
+        assert_eq!(parse_semver("v1.5.0"), Some((1, 5, 0)));
+        assert_eq!(parse_semver("piper 1.5.2"), Some((1, 5, 2)));
+        assert!(is_version_at_least("1.9.0", "1.5.0"));
+        assert!(is_version_at_least("1.5.0", "1.5.0"));
+        assert!(!is_version_at_least("1.4.9", "1.5.0"));
+        assert!(!is_version_at_least("piper-macos-arm64-v1", "1.5.0"));
+    }
+
+    #[test]
+    fn legacy_v1_model_stays_valid_and_reports_update_available() {
+        let tmp = std::env::temp_dir().join(format!("rss-piper-legacy-{}", unique_nanos()));
+        let spec = find_spec("ru_RU-dmitri-medium").unwrap();
+        let model_dir = tmp.join("models").join(spec.id);
+        fs::create_dir_all(&model_dir).unwrap();
+
+        let onnx = model_dir.join(format!("{}.onnx", spec.id));
+        let cfg = model_dir.join(format!("{}.onnx.json", spec.id));
+        let card = model_dir.join("MODEL_CARD");
+        fs::write(&onnx, b"legacy-onnx-bytes").unwrap();
+        fs::write(&cfg, br#"{"audio":{"sample_rate":22050}}"#).unwrap();
+        fs::write(&card, b"legacy model card").unwrap();
+
+        // Legacy meta.json has NO `revision` field and a different onnx size/sha256.
+        let legacy_meta = serde_json::json!({
+            "modelId": spec.id,
+            "onnxSha256": sha256_file(&onnx).unwrap(),
+            "configSha256": sha256_file(&cfg).unwrap(),
+            "modelCardSha256": sha256_file(&card).unwrap(),
+            "onnxMd5": "00000000000000000000000000000000",
+            "configMd5": "00000000000000000000000000000000",
+            "modelCardMd5": "00000000000000000000000000000000",
+            "onnxBytes": 17u64,
+        });
+        fs::write(model_dir.join("meta.json"), serde_json::to_vec(&legacy_meta).unwrap()).unwrap();
+
+        let verified = verify_installed_model(&tmp, spec).expect("legacy model must remain valid");
+        assert_eq!(verified.revision.as_deref(), Some(LEGACY_MODELS_REVISION));
+        assert!(verified.update_available);
+        assert_eq!(read_model_min_piper_version(&cfg), None);
+
+        // Legacy model without `piper_version` is compatible with Piper 1.9.0 and 1.4.9,
+        // but still rejected on an incompatible or unknown engine version.
+        assert!(check_model_engine_compatibility(spec, &verified, &cfg, Some("1.9.0")).is_ok());
+        assert!(check_model_engine_compatibility(spec, &verified, &cfg, Some("1.4.9")).is_ok());
+        assert!(check_model_engine_compatibility(spec, &verified, &cfg, Some("0.9.0")).is_err());
+        assert!(check_model_engine_compatibility(spec, &verified, &cfg, None).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn new_model_requires_piper_1_5_0_and_rejects_1_4_9() {
+        let tmp = std::env::temp_dir().join(format!("rss-piper-cfg-{}", unique_nanos()));
+        fs::create_dir_all(&tmp).unwrap();
+        let spec = find_spec("ru_RU-dmitri-medium").unwrap();
+        let cfg = tmp.join("model.onnx.json");
+        fs::write(&cfg, br#"{"audio":{"sample_rate":22050},"piper_version":"1.5.0"}"#).unwrap();
+        assert_eq!(read_model_min_piper_version(&cfg).as_deref(), Some("1.5.0"));
+
+        let current_model = PiperInstalledModel {
+            model_id: spec.id.to_string(),
+            onnx_path: tmp.join("model.onnx").to_string_lossy().to_string(),
+            config_path: cfg.to_string_lossy().to_string(),
+            model_card_path: None,
+            bytes: spec.expected_onnx_bytes,
+            revision: Some(OFFICIAL_MODELS_REVISION.to_string()),
+            update_available: false,
+        };
+        assert!(check_model_engine_compatibility(spec, &current_model, &cfg, Some("1.9.0")).is_ok());
+        assert!(check_model_engine_compatibility(spec, &current_model, &cfg, Some("1.5.0")).is_ok());
+        assert!(check_model_engine_compatibility(spec, &current_model, &cfg, Some("1.4.9")).is_err());
+        assert!(check_model_engine_compatibility(spec, &current_model, &cfg, None).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

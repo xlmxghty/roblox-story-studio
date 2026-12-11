@@ -3,6 +3,7 @@ import { PIPER_VOICE_CATALOG } from "../core/audio/piperCatalog";
 import {
   PiperError,
   type PiperDownloadProgress,
+  type PiperInstalledModel,
   type PiperInstallStatus,
 } from "../core/audio/types";
 import type { Translate } from "../i18n";
@@ -27,7 +28,7 @@ export function PiperModelsPanel(props: {
   const piper = platform.piper;
 
   const [engineStatus, setEngineStatus] = useState<PiperInstallStatus | null>(null);
-  const [installedIds, setInstalledIds] = useState<Set<string>>(new Set());
+  const [installedModels, setInstalledModels] = useState<Map<string, PiperInstalledModel>>(new Map());
   const [checkFailed, setCheckFailed] = useState(false);
 
   // Single active operation lock prevents concurrent downloads/installs from colliding.
@@ -42,7 +43,7 @@ export function PiperModelsPanel(props: {
     if (!piper) {
       const missing: PiperInstallStatus = { installed: false };
       setEngineStatus(missing);
-      setInstalledIds(new Set());
+      setInstalledModels(new Map());
       onStateChange(missing, []);
       return;
     }
@@ -50,9 +51,10 @@ export function PiperModelsPanel(props: {
     setErrorMsg(null);
     try {
       const [st, models] = await Promise.all([piper.checkStatus(), piper.listInstalledModels()]);
+      const map = new Map(models.map((m) => [m.modelId, m]));
       const ids = models.map((m) => m.modelId);
       setEngineStatus(st);
-      setInstalledIds(new Set(ids));
+      setInstalledModels(map);
       onStateChange(st, ids);
     } catch (e) {
       setCheckFailed(true);
@@ -80,8 +82,9 @@ export function PiperModelsPanel(props: {
       const st = await piper.installEngine();
       setEngineStatus(st);
       const models = await piper.listInstalledModels();
+      const map = new Map(models.map((m) => [m.modelId, m]));
       const ids = models.map((m) => m.modelId);
-      setInstalledIds(new Set(ids));
+      setInstalledModels(map);
       onStateChange(st, ids);
     } catch (e) {
       const dlSt = await piper.getDownloadStatus().catch(() => null);
@@ -114,7 +117,8 @@ export function PiperModelsPanel(props: {
   }
 
   async function downloadModel(modelId: string) {
-    if (!piper || anyBusy || installedIds.has(modelId)) return;
+    const existing = installedModels.get(modelId);
+    if (!piper || anyBusy || (existing && !existing.updateAvailable)) return;
     setErrorMsg(null);
     setInfoMsg(null);
     setDownloadingId(modelId);
@@ -229,7 +233,9 @@ export function PiperModelsPanel(props: {
           {t("piperModelsTitle")}
         </p>
         {PIPER_VOICE_CATALOG.map((model) => {
-          const installed = installedIds.has(model.id);
+          const installedEntry = installedModels.get(model.id);
+          const installed = Boolean(installedEntry);
+          const updateAvailable = Boolean(installedEntry?.updateAvailable);
           const isDownloadingThis = downloadingId === model.id;
           const displayName = piperModelLabel(model.id, t);
           const mb = Math.round(model.sizeBytes / (1024 * 1024));
@@ -242,8 +248,11 @@ export function PiperModelsPanel(props: {
                   <span className={installed ? "badge" : "badge muted"}>
                     {installed ? t("piperModelInstalled") : t("piperModelNotInstalled")}
                   </span>
+                  {updateAvailable && (
+                    <span className="badge warn">{t("piperModelUpdateAvailable")}</span>
+                  )}
                 </div>
-                <small className="muted">{t("piperModelMeta", { mb })}</small>
+                <small className="muted">{t("piperModelMeta", { license: model.licenseLabel, mb })}</small>
                 {isDownloadingThis && (
                   <div style={{ marginTop: 4 }}>
                     <small className="muted" role="status">
@@ -270,9 +279,16 @@ export function PiperModelsPanel(props: {
                     {t("cancel")}
                   </button>
                 ) : installed ? (
-                  <button className="btn" disabled={anyBusy} onClick={() => void deleteModel(model.id)}>
-                    {t("piperDeleteModelBtn")}
-                  </button>
+                  <>
+                    {updateAvailable && (
+                      <button className="btn primary" disabled={anyBusy} onClick={() => void downloadModel(model.id)}>
+                        {t("piperUpdateModelBtn")}
+                      </button>
+                    )}
+                    <button className="btn" disabled={anyBusy} onClick={() => void deleteModel(model.id)}>
+                      {t("piperDeleteModelBtn")}
+                    </button>
+                  </>
                 ) : (
                   <button className="btn" disabled={anyBusy} onClick={() => void downloadModel(model.id)}>
                     {t("piperDownloadBtn")}

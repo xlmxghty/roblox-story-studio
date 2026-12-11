@@ -1,4 +1,5 @@
 import { GeminiError, type GeminiTransport } from "../../src/core/analysis/gemini";
+import { PIPER_VOICES_REVISION } from "../../src/core/audio/piperCatalog";
 import {
   PiperError,
   TtsError,
@@ -23,6 +24,7 @@ export interface FakePlatform extends Platform {
   ttsCalls: TtsRequest[];
   ttsAnswers: (Uint8Array | Error)[];
   piperInstalled: boolean;
+  piperVersion: string;
   piperModels: Map<string, PiperInstalledModel>;
   piperCalls: PiperSynthesisRequest[];
   piperAnswers: (Uint8Array | Error)[];
@@ -73,6 +75,7 @@ export function fakePlatform(root: string): FakePlatform {
     ttsCalls,
     ttsAnswers,
     piperInstalled: false,
+    piperVersion: "1.9.0",
     piperModels,
     piperCalls,
     piperAnswers,
@@ -100,12 +103,12 @@ export function fakePlatform(root: string): FakePlatform {
     piper: {
       async checkStatus() {
         return p.piperInstalled
-          ? { installed: true, binaryPath: "/mock/piper/bin/piper", version: "piper-macos-arm64-v1" }
+          ? { installed: true, binaryPath: "/mock/piper/bin/piper", version: p.piperVersion }
           : { installed: false, reason: "Piper binary is not installed" };
       },
       async installEngine() {
         p.piperInstalled = true;
-        return { installed: true, binaryPath: "/mock/piper/bin/piper", version: "piper-macos-arm64-v1" };
+        return { installed: true, binaryPath: "/mock/piper/bin/piper", version: p.piperVersion };
       },
       async uninstallEngine(confirmed: boolean) {
         if (!confirmed) throw new PiperError("unknown", "Engine uninstall requires explicit user confirmation");
@@ -115,10 +118,11 @@ export function fakePlatform(root: string): FakePlatform {
         return [...piperModels.values()];
       },
       async downloadModel(modelId, onProgress) {
-        if (piperModels.has(modelId)) return piperModels.get(modelId)!;
+        const existing = piperModels.get(modelId);
+        if (existing && !existing.updateAvailable) return existing;
         piperDownloadCancelled = false;
-        piperDlStatus = { state: "downloading", modelId, downloadedBytes: 0, totalBytes: 63_201_294, file: "onnx" };
-        onProgress?.({ modelId, downloadedBytes: 31_600_000, totalBytes: 63_201_294, file: "onnx" });
+        piperDlStatus = { state: "downloading", modelId, downloadedBytes: 0, totalBytes: 63_221_984, file: "onnx" };
+        onProgress?.({ modelId, downloadedBytes: 31_610_992, totalBytes: 63_221_984, file: "onnx" });
         if (piperDownloadCancelled) {
           piperDlStatus = { state: "cancelled", modelId, downloadedBytes: 0 };
           throw new PiperError("unknown", "Download cancelled");
@@ -128,7 +132,9 @@ export function fakePlatform(root: string): FakePlatform {
           onnxPath: `/mock/piper/models/${modelId}/${modelId}.onnx`,
           configPath: `/mock/piper/models/${modelId}/${modelId}.onnx.json`,
           modelCardPath: `/mock/piper/models/${modelId}/MODEL_CARD`,
-          bytes: 63_201_294,
+          bytes: 63_221_984,
+          revision: PIPER_VOICES_REVISION,
+          updateAvailable: false,
         };
         piperModels.set(modelId, m);
         piperDlStatus = { state: "idle", downloadedBytes: 0 };
@@ -147,7 +153,24 @@ export function fakePlatform(root: string): FakePlatform {
       async synthesize(req) {
         piperCalls.push(req);
         if (!p.piperInstalled) throw new PiperError("not_installed", "Piper binary is not installed");
-        if (!piperModels.has(req.modelId)) throw new PiperError("model_missing", `Model ${req.modelId} is not installed`);
+        const installed = piperModels.get(req.modelId);
+        if (!installed) throw new PiperError("model_missing", `Model ${req.modelId} is not installed`);
+        const reqMin = installed.revision === PIPER_VOICES_REVISION ? [1, 5] : [1, 0];
+        const parts = p.piperVersion.replace(/^v/i, "").split(".").map(Number);
+        const maj = parts[0];
+        const min = parts[1];
+        const versionOk =
+          maj !== undefined &&
+          min !== undefined &&
+          !Number.isNaN(maj) &&
+          !Number.isNaN(min) &&
+          (maj > reqMin[0]! || (maj === reqMin[0]! && min >= reqMin[1]!));
+        if (!versionOk) {
+          throw new PiperError(
+            "process_failed",
+            `Model '${req.modelId}' requires Piper ${reqMin[0]}.${reqMin[1]}.0 or newer (installed: ${p.piperVersion || "unknown"})`,
+          );
+        }
         const a = piperAnswers.shift();
         if (a === undefined) throw new PiperError("unknown", "no scripted Piper answer");
         if (a instanceof Error) throw a;

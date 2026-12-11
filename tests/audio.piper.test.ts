@@ -10,7 +10,7 @@ import {
   resolveVoiceEngine,
 } from "../src/core/audio/cache";
 import { createDefaultAudioManifest, synthesizeAll, synthesizeLine } from "../src/core/audio/engine";
-import { findPiperCatalogModel, PIPER_VOICE_CATALOG } from "../src/core/audio/piperCatalog";
+import { findPiperCatalogModel, PIPER_VOICE_CATALOG, PIPER_VOICES_REVISION } from "../src/core/audio/piperCatalog";
 import {
   DEFAULT_TTS_MODEL,
   DEFAULT_TTS_SAMPLE_RATE,
@@ -66,24 +66,44 @@ function makeFakePiper(onSynth: (req: PiperSynthesisRequest) => Promise<Uint8Arr
 }
 
 describe("Stage P1: Piper catalog, backward compatibility, cache keys, and engine routing", () => {
-  it("contains only the two approved CC0 Russian models (dmitri & denis) with official metadata", () => {
+  it("contains only the two approved Russian models (dmitri & denis) pinned to immutable revision b955d4c0 with verified digests", () => {
     expect(PIPER_VOICE_CATALOG).toHaveLength(2);
     expect(PIPER_VOICE_CATALOG.map((m) => m.id)).toEqual(["ru_RU-dmitri-medium", "ru_RU-denis-medium"]);
+    expect(PIPER_VOICES_REVISION).toBe("b955d4c0b44d917ff51af8cd5710545f874ccc54");
 
     // Restricted/undocumented voices are intentionally excluded.
     expect(findPiperCatalogModel("ru_RU-irina-medium")).toBeUndefined();
     expect(findPiperCatalogModel("ru_RU-ruslan-medium")).toBeUndefined();
 
+    const dmitri = findPiperCatalogModel("ru_RU-dmitri-medium")!;
+    const denis = findPiperCatalogModel("ru_RU-denis-medium")!;
+
+    expect(dmitri.onnxMd5).toBe("3f68914893fb107c454fd05e80196981");
+    expect(dmitri.onnxSha256).toBe("9ed9941bac7373f2ec1be36627e0e71a349a59ca5522d4363fd50701db05193a");
+    expect(dmitri.configBytes).toBe(6_197);
+    expect(dmitri.configMd5).toBe("7ba9b8c1470022d238b09c997bd46a9f");
+    expect(dmitri.baseModelLicense).toBe("CC BY 4.0");
+
+    expect(denis.onnxMd5).toBe("0fdddcfaf23c01e9804bab8004e7d725");
+    expect(denis.onnxSha256).toBe("879bc365cb14d1380e3f5ed6044162ccf54c99f6161871569b7f830aec3ce841");
+    expect(denis.configBytes).toBe(6_196);
+    expect(denis.configMd5).toBe("f4932d114829349b68007cbf4ee5147e");
+    expect(denis.baseModelLicense).toBe("CC0");
+
     for (const model of PIPER_VOICE_CATALOG) {
       expect(model.language).toBe("ru");
       expect(model.sampleRate).toBe(22050);
-      expect(model.sizeBytes).toBe(63_201_294);
+      expect(model.sizeBytes).toBe(63_221_984);
+      expect(model.revision).toBe(PIPER_VOICES_REVISION);
+      expect(model.minPiperVersion).toBe("1.5.0");
       expect(model.datasetLicense).toBe("CC0");
       expect(model.commercialUseAllowed).toBe(true);
-      expect(model.onnxUrl).toMatch(/^https:\/\/huggingface\.co\/rhasspy\/piper-voices\/resolve\/v1\.0\.0\/.*\.onnx$/);
-      expect(model.configUrl).toMatch(/^https:\/\/huggingface\.co\/rhasspy\/piper-voices\/resolve\/v1\.0\.0\/.*\.onnx\.json$/);
-      expect(model.modelCardUrl).toMatch(/^https:\/\/huggingface\.co\/rhasspy\/piper-voices\/resolve\/v1\.0\.0\/.*MODEL_CARD$/);
-      expect(model.sourceUrl).toMatch(/^https:\/\/huggingface\.co\/rhasspy\/piper-voices\/tree\/v1\.0\.0\//);
+      // Never point to floating `main` or legacy `v1.0.0`
+      expect(model.onnxUrl).toContain(`/resolve/${PIPER_VOICES_REVISION}/`);
+      expect(model.configUrl).toContain(`/resolve/${PIPER_VOICES_REVISION}/`);
+      expect(model.modelCardUrl).toContain(`/resolve/${PIPER_VOICES_REVISION}/`);
+      expect(model.sourceUrl).toContain(`/tree/${PIPER_VOICES_REVISION}/`);
+      expect(model.onnxUrl).not.toContain("/main/");
     }
   });
 

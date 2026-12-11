@@ -104,6 +104,10 @@ export interface PiperInstalledModel {
   configPath: string;
   modelCardPath?: string;
   bytes: number;
+  /** Installed rhasspy/piper-voices revision (e.g. "v1.0.0" or pinned commit SHA). */
+  revision?: string;
+  /** True when an older compatible revision is installed and the pinned revision is available. */
+  updateAvailable?: boolean;
 }
 
 export interface PiperDownloadProgress {

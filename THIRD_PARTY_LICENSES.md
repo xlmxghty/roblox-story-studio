@@ -31,8 +31,8 @@ Dev-only tools (Vite, Vitest, TypeScript, Testing Library, jsdom) are not shippe
 | Component | Stage | What must be checked |
 |---|---|---|
 | FFmpeg | 6 | Use an LGPL build only (no GPL/nonfree encoders). Record build flags and source offer. |
-| Piper TTS engine | 5 | Not bundled in the macOS DMG. Installed separately on user request from a reproducible `OHF-Voice/piper1-gpl` (GPL-3.0-or-later) + `espeak-ng` (GPL-3.0) + `onnxruntime` (MIT) build. See [docs/PIPER_LICENSING.md](docs/PIPER_LICENSING.md). |
-| Piper voice models (RU/EN) | 5 | Not bundled in the DMG. Stage P1/P2 allow-list includes only CC0 Russian models (`ru_RU-dmitri-medium`, `ru_RU-denis-medium`); `.onnx`, `.onnx.json`, and `MODEL_CARD` are downloaded on user request. See [docs/PIPER_LICENSING.md](docs/PIPER_LICENSING.md). |
+| Piper TTS engine | 5 | Not bundled in the macOS DMG. Installed separately on user request from a reproducible `OHF-Voice/piper1-gpl` `v1.9.0` (GPL-3.0-or-later) + `espeak-ng` (GPL-3.0) + `onnxruntime` (MIT) build. See [docs/PIPER_LICENSING.md](docs/PIPER_LICENSING.md). |
+| Piper voice models (RU) | 5 | Not bundled in the DMG. Allow-list pinned to `rhasspy/piper-voices` commit `b955d4c0b44d917ff51af8cd5710545f874ccc54`: `ru_RU-denis-medium` (Russian dataset CC0 + `rdh` base CC0) and `ru_RU-dmitri-medium` (Russian dataset CC0 + `hifi_tts_92` base from NVIDIA Hi-Fi Multi-Speaker English TTS Dataset, Reader 92 / Cori Samuel, CC BY 4.0: https://creativecommons.org/licenses/by/4.0/). `.onnx`, `.onnx.json`, and `MODEL_CARD` are downloaded on user request. See [docs/PIPER_LICENSING.md](docs/PIPER_LICENSING.md). |
 | ONNX Runtime and background-removal model (U²-Net / ISNet / other) | 4 | Runtime license and the model's own license/terms. |
 | Fonts for subtitles | 5 | Use only fonts with a redistribution-friendly license (e.g. SIL OFL) or system fonts. |
 
