@@ -423,20 +423,33 @@ export function AudioTab(props: {
         },
         onUpdate: async (st, mf) => {
           if (!mountedRef.current || abortRef.current !== ctrl) return;
-          setQueueState(st);
-          setProgress({ done: st.completedLineIds.length, total: st.lineIds.length });
           if (mf !== lastRefreshedManifest) {
             lastRefreshedManifest = mf;
             setManifest(mf);
             await refreshStatuses(analysis, mf);
+            if (!mountedRef.current || abortRef.current !== ctrl) return;
+          }
+          // Only paint live running progress inside `onUpdate`; terminal states ("paused", "stopped",
+          // "completed") are committed atomically alongside `setBatchBusy(false)` after `runAudioQueue`
+          // returns so the UI never renders a paused/error queue while `running` (`batchBusy`) is still true.
+          if (st.status === "running") {
+            setQueueState(st);
+            setProgress({ done: st.completedLineIds.length, total: st.lineIds.length });
           }
         },
       });
       if (!mountedRef.current || abortRef.current !== ctrl) return;
-      setQueueState(res.state);
+      if (res.manifest !== lastRefreshedManifest) {
+        lastRefreshedManifest = res.manifest;
+        await refreshStatuses(analysis, res.manifest);
+        if (!mountedRef.current || abortRef.current !== ctrl) return;
+      }
+      // Commit terminal queue state and release `batchBusy` in the same React render batch.
+      abortRef.current = null;
+      setBatchBusy(false);
+      setProgress(null);
       setManifest(res.manifest);
-      await refreshStatuses(analysis, res.manifest);
-      if (!mountedRef.current || abortRef.current !== ctrl) return;
+      setQueueState(res.state);
       if (res.state.status === "stopped") {
         setStatusMsg(t("audioBatchStopped"));
       } else if (res.state.status === "completed") {
@@ -450,13 +463,17 @@ export function AudioTab(props: {
       }
     } catch (e) {
       if (!mountedRef.current || abortRef.current !== ctrl) return;
-      if (!(e instanceof TtsCancelled)) {
-        setErrorMsg(err(e));
-      }
       const latest = await repo.loadAudioManifest(dir).catch(() => null);
       if (latest && mountedRef.current && abortRef.current === ctrl) {
         setManifest(latest);
         await refreshStatuses(analysis, latest);
+      }
+      if (!mountedRef.current || abortRef.current !== ctrl) return;
+      abortRef.current = null;
+      setBatchBusy(false);
+      setProgress(null);
+      if (!(e instanceof TtsCancelled)) {
+        setErrorMsg(err(e));
       }
     } finally {
       if (abortRef.current === ctrl) {
