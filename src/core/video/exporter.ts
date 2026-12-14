@@ -19,6 +19,41 @@ function padIndex(i: number): string {
   return String(i).padStart(5, "0");
 }
 
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+
+/** Checks that a buffer is non-empty and starts with the standard 8-byte PNG signature. */
+export function isValidPngBytes(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 32) return false;
+  for (let i = 0; i < PNG_SIGNATURE.length; i++) {
+    if (bytes[i] !== PNG_SIGNATURE[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Samples a lightweight 5×5 grid of pixels from a rendered `<canvas>` to verify that drawing
+ * actually produced opaque content rather than leaving an empty/transparent frame.
+ */
+export function canvasHasVisiblePixels(canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D): boolean {
+  if (canvas.width <= 0 || canvas.height <= 0 || typeof ctx.getImageData !== "function") {
+    return true;
+  }
+  try {
+    const steps = 5;
+    for (let gy = 0; gy < steps; gy++) {
+      const y = Math.min(canvas.height - 1, Math.floor(((gy + 0.5) * canvas.height) / steps));
+      for (let gx = 0; gx < steps; gx++) {
+        const x = Math.min(canvas.width - 1, Math.floor(((gx + 0.5) * canvas.width) / steps));
+        const px = ctx.getImageData(x, y, 1, 1).data;
+        if ((px[3] ?? 0) > 0) return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Validates that a timeline has all required non-blocking materials before invoking FFmpeg.
  * Non-blocking warnings (e.g. stale audio, opaque character PNG, aspect-ratio cover crop) do NOT block export.
@@ -224,6 +259,10 @@ export async function exportProjectVideo(opts: ExportProjectVideoOptions): Promi
       characters: mappedAssets,
       missingBackgroundLabel,
     });
+    const ctx = reusableCanvas.getContext("2d");
+    if (ctx && !canvasHasVisiblePixels(reusableCanvas, ctx)) {
+      throw new VideoExportError("unknown", `Rendered frame for line ${seg.lineIndex + 1} is empty or transparent`);
+    }
     return canvasToPngBytes(reusableCanvas);
   };
 
@@ -241,6 +280,9 @@ export async function exportProjectVideo(opts: ExportProjectVideoOptions): Promi
       const seg = segments[i]!;
       const pngBytes = await renderPng(seg);
       checkCancelled();
+      if (!isValidPngBytes(pngBytes)) {
+        throw new VideoExportError("io", `Rendered PNG frame is empty or invalid (${seg.frameRelPath})`);
+      }
       await fs.writeBytes(join(dir, tempRootRel, seg.frameRelPath), pngBytes);
       const pct = Math.min(35, Math.round(((i + 1) / segments.length) * 35));
       emit({

@@ -15,7 +15,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -375,20 +375,63 @@ fn write_wav_header<W: Write>(writer: &mut W, data_bytes: u32) -> Result<(), std
     Ok(())
 }
 
+/// Validates that a rendered PNG frame on disk is non-empty and begins with the 8-byte PNG signature.
+fn validate_png_file(path: &Path) -> Result<(), String> {
+    let mut f = File::open(path).map_err(|e| format!("Cannot open frame: {e}"))?;
+    let len = f.metadata().map_err(|e| format!("Cannot stat frame: {e}"))?.len();
+    if len < 32 {
+        return Err(format!("PNG frame is too small ({len} bytes)"));
+    }
+    let mut sig = [0u8; 8];
+    f.read_exact(&mut sig)
+        .map_err(|e| format!("Failed reading PNG signature: {e}"))?;
+    const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if sig != PNG_MAGIC {
+        return Err("Frame file does not have a valid PNG header".to_string());
+    }
+    Ok(())
+}
+
 /// Builds the `-vf` filtergraph string with constant frame rate, yuv420p, and smooth fade transitions
 /// at exact scene boundary timestamps without ever shifting A/V sync.
+///
+/// CRITICAL: FFmpeg's `fade` filter holds solid black outside its active transition window
+/// (`t >= out_st + d` for `t=out`, and `t < in_st` for `t=in`). Without timeline editing
+/// (`enable='between(t\,start\,end)'`), chaining `fade=t=out` followed by `fade=t=in` on the same
+/// stream turns 100% of the video black. Scoping each fade strictly to its `[start, end]` window
+/// leaves all frames outside transitions untouched.
 fn build_video_filter_graph(fps: u32, fade_boundaries_ms: &[u64], total_duration_ms: u64) -> String {
     let mut filters = vec![format!("fps={fps}"), "format=yuv420p".to_string()];
     let total_sec = total_duration_ms as f64 / 1000.0;
 
-    for &boundary_ms in fade_boundaries_ms {
+    let mut sorted: Vec<u64> = fade_boundaries_ms.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut prev_in_end = 0.0_f64;
+    for (idx, &boundary_ms) in sorted.iter().enumerate() {
         let t = boundary_ms as f64 / 1000.0;
-        if t <= FADE_DURATION_SEC || t + FADE_DURATION_SEC >= total_sec {
+        if t <= 0.05 || t >= total_sec - 0.05 {
             continue;
         }
-        let out_st = (t - FADE_DURATION_SEC).max(0.0);
-        filters.push(format!("fade=t=out:st={out_st:.3}:d={FADE_DURATION_SEC:.3}"));
-        filters.push(format!("fade=t=in:st={t:.3}:d={FADE_DURATION_SEC:.3}"));
+        let avail_before = (t - prev_in_end).max(0.0);
+        let avail_after = match sorted.get(idx + 1) {
+            Some(&next_ms) => ((next_ms as f64 / 1000.0) - t).max(0.0) * 0.5,
+            None => (total_sec - t).max(0.0),
+        };
+        let d = FADE_DURATION_SEC.min(avail_before).min(avail_after);
+        if d < 0.05 {
+            continue;
+        }
+        let out_st = (t - d).max(0.0);
+        let in_end = (t + d).min(total_sec);
+        filters.push(format!(
+            "fade=t=out:st={out_st:.3}:d={d:.3}:enable='between(t\\,{out_st:.3}\\,{t:.3})'"
+        ));
+        filters.push(format!(
+            "fade=t=in:st={t:.3}:d={d:.3}:enable='between(t\\,{t:.3}\\,{in_end:.3})'"
+        ));
+        prev_in_end = in_end;
     }
 
     filters.join(",")
@@ -593,6 +636,14 @@ fn run_export_blocking(
                     format!("Rendered frame missing on disk: {}", seg.frame_rel_path),
                 ));
             }
+            if let Err(reason) = validate_png_file(&frame_abs) {
+                drop(wav_writer);
+                cleanup(&part_path, &temp_dir);
+                return Err(fail(
+                    "io",
+                    format!("Invalid rendered PNG frame '{}': {reason}", seg.frame_rel_path),
+                ));
+            }
 
             let written_frames = if let Some(ref audio_rel) = seg.audio_file {
                 let safe_audio = validate_safe_rel_path(audio_rel)?;
@@ -653,7 +704,7 @@ fn run_export_blocking(
         wav_file.flush().map_err(|e| fail("io", e.to_string()))?;
         drop(wav_file);
 
-        fs::write(&concat_path, concat_lines.join("\n"))
+        fs::write(&concat_path, format!("{}\n", concat_lines.join("\n")))
             .map_err(|e| fail("io", format!("Failed to write concat manifest: {e}")))?;
 
         // Exact total duration from actual mixed PCM frames.
@@ -923,11 +974,23 @@ mod tests {
 
     #[test]
     fn builds_fade_filter_graph_and_parses_progress() {
-        let vf = build_video_filter_graph(30, &[2000, 5000], 8000);
+        let vf_cut = build_video_filter_graph(30, &[], 5000);
+        assert_eq!(vf_cut, "fps=30,format=yuv420p");
+
+        let vf = build_video_filter_graph(30, &[5000, 2000, 2000], 8000);
         assert!(vf.starts_with("fps=30,format=yuv420p"));
-        assert!(vf.contains("fade=t=out:st=1.750:d=0.250"));
-        assert!(vf.contains("fade=t=in:st=2.000:d=0.250"));
-        assert!(vf.contains("fade=t=out:st=4.750:d=0.250"));
+        assert!(vf.contains("fade=t=out:st=1.750:d=0.250:enable='between(t\\,1.750\\,2.000)'"));
+        assert!(vf.contains("fade=t=in:st=2.000:d=0.250:enable='between(t\\,2.000\\,2.250)'"));
+        assert!(vf.contains("fade=t=out:st=4.750:d=0.250:enable='between(t\\,4.750\\,5.000)'"));
+        assert!(vf.contains("fade=t=in:st=5.000:d=0.250:enable='between(t\\,5.000\\,5.250)'"));
+
+        // Tightly spaced fade boundaries clamp cleanly without overlapping enable windows
+        let vf_tight = build_video_filter_graph(30, &[2000, 2400], 5000);
+        assert!(vf_tight.contains("fade=t=out:st=1.800:d=0.200:enable='between(t\\,1.800\\,2.000)'"));
+        assert!(vf_tight.contains("fade=t=in:st=2.000:d=0.200:enable='between(t\\,2.000\\,2.200)'"));
+        assert!(vf_tight.contains("fade=t=out:st=2.200:d=0.200:enable='between(t\\,2.200\\,2.400)'"));
+        assert!(vf_tight.contains("fade=t=in:st=2.400:d=0.200:enable='between(t\\,2.400\\,2.600)'"));
+
         assert_eq!(parse_out_time_us("out_time_us=1250000"), Some(1_250_000));
         assert_eq!(parse_out_time_us("out_time_us=N/A"), None);
     }

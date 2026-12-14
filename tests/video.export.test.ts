@@ -1,3 +1,4 @@
+import { deflateSync } from "node:zlib";
 import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
@@ -7,7 +8,13 @@ import { encodePcmToWav } from "../src/core/audio/wav";
 import { createDefaultBackgroundManifest, saveLocationBackground } from "../src/core/backgrounds/engine";
 import { join } from "../src/core/fs";
 import { ProjectRepository } from "../src/core/repository";
-import { buildExportSegments, exportProjectVideo, validateTimelineForExport } from "../src/core/video/exporter";
+import {
+  buildExportSegments,
+  canvasHasVisiblePixels,
+  exportProjectVideo,
+  isValidPngBytes,
+  validateTimelineForExport,
+} from "../src/core/video/exporter";
 import { generateSrt } from "../src/core/video/srt";
 import { buildVideoTimeline } from "../src/core/video/timeline";
 import { VideoExportError, type VideoExportProgress } from "../src/core/video/types";
@@ -266,65 +273,223 @@ describe("Video MP4 export engine (Stage V3)", () => {
     expect(buildExportSegments(timeline).segments).toHaveLength(3);
   });
 
+  it("validates rendered PNG headers and detects blank/transparent canvases before FFmpeg", async () => {
+    expect(isValidPngBytes(new Uint8Array(0))).toBe(false);
+    expect(isValidPngBytes(new Uint8Array(64))).toBe(false);
+    expect(isValidPngBytes(makePng(1920, 1080, 1))).toBe(true);
+
+    const blankCanvas = { width: 1920, height: 1080 } as HTMLCanvasElement;
+    const blankCtx = {
+      getImageData: () => ({ data: new Uint8ClampedArray([0, 0, 0, 0]) }),
+    } as unknown as CanvasRenderingContext2D;
+    const paintedCtx = {
+      getImageData: () => ({ data: new Uint8ClampedArray([210, 50, 50, 255]) }),
+    } as unknown as CanvasRenderingContext2D;
+
+    expect(canvasHasVisiblePixels(blankCanvas, blankCtx)).toBe(false);
+    expect(canvasHasVisiblePixels(blankCanvas, paintedCtx)).toBe(true);
+
+    const { p, proj, analysis, timeline } = await seedReadyProject("16:9");
+    await expect(
+      exportProjectVideo({
+        dir: proj.dir,
+        project: proj.data,
+        analysis,
+        timeline,
+        outputPath: join(proj.dir, "renders/bad_png.mp4"),
+        quality: "draft",
+        subtitlePosition: "above_speaker",
+        fs: nodeFs,
+        transport: p.videoExport!,
+        bgAssets: {},
+        charAssets: {},
+        charHasAlpha: {},
+        renderSegmentPng: async () => new Uint8Array([1, 2, 3, 4]),
+      }),
+    ).rejects.toMatchObject({ code: "io" });
+    expect(p.videoExportCalls).toHaveLength(0);
+    expect(p.videoExportCleanedIds).toHaveLength(1);
+  });
+
   const ffmpegBin = "/opt/homebrew/bin/ffmpeg";
   const ffprobeBin = "/opt/homebrew/bin/ffprobe";
+
+  function crc32(buf: Uint8Array): number {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) {
+      c ^= buf[i]!;
+      for (let k = 0; k < 8; k++) {
+        c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+      }
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  }
+
+  function makeRgbaPng(width: number, height: number, rgba: [number, number, number, number]): Uint8Array {
+    const [r, g, b, a] = rgba;
+    const rowLen = 1 + width * 4;
+    const raw = new Uint8Array(rowLen * height);
+    for (let y = 0; y < height; y++) {
+      const base = y * rowLen;
+      raw[base] = 0;
+      for (let x = 0; x < width; x++) {
+        const px = base + 1 + x * 4;
+        raw[px] = r;
+        raw[px + 1] = g;
+        raw[px + 2] = b;
+        raw[px + 3] = a;
+      }
+    }
+    const chunk = (tag: string, data: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(12 + data.length);
+      const dv = new DataView(out.buffer);
+      dv.setUint32(0, data.length, false);
+      for (let i = 0; i < 4; i++) out[4 + i] = tag.charCodeAt(i);
+      out.set(data, 8);
+      dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)), false);
+      return out;
+    };
+    const ihdr = new Uint8Array(13);
+    const idv = new DataView(ihdr.buffer);
+    idv.setUint32(0, width, false);
+    idv.setUint32(4, height, false);
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // RGBA (matches HTML5 Canvas toBlob("image/png"))
+    const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const c1 = chunk("IHDR", ihdr);
+    const c2 = chunk("IDAT", new Uint8Array(deflateSync(raw, { level: 1 })));
+    const c3 = chunk("IEND", new Uint8Array(0));
+    const png = new Uint8Array(sig.length + c1.length + c2.length + c3.length);
+    let off = 0;
+    for (const part of [sig, c1, c2, c3]) {
+      png.set(part, off);
+      off += part.length;
+    }
+    return png;
+  }
+
+  function decodeMp4FrameCenterRgb(mp4Path: string, width: number, height: number, timeSec: number): [number, number, number] {
+    const raw = execFileSync(ffmpegBin, [
+      "-v", "error",
+      "-ss", timeSec.toFixed(3),
+      "-i", mp4Path,
+      "-frames:v", "1",
+      "-f", "rawvideo",
+      "-pix_fmt", "rgb24",
+      "pipe:1",
+    ]);
+    expect(raw.byteLength).toBe(width * height * 3);
+    const idx = (Math.floor(height / 2) * width + Math.floor(width / 2)) * 3;
+    return [raw[idx]!, raw[idx + 1]!, raw[idx + 2]!];
+  }
+
   it.skipIf(!existsSync(ffmpegBin) || !existsSync(ffprobeBin))(
-    "live macOS FFmpeg check: encodes real H.264/AAC MP4 with concat + fade and exact duration",
+    "live macOS FFmpeg regression: 16:9 and 9:16 RGBA PNGs with multi-scene fade transitions decode to bright non-black scene pixels",
     async () => {
-      const root = tempRoot();
-      const framesDir = join(root, "frames");
-      await nodeFs.mkdirp(framesDir);
+      for (const { label, width, height } of [
+        { label: "16x9", width: 640, height: 360 },
+        { label: "9x16", width: 360, height: 640 },
+      ]) {
+        const root = tempRoot();
+        const framesDir = join(root, "frames");
+        await nodeFs.mkdirp(framesDir);
 
-      // Generate two real 320x180 solid PNGs via FFmpeg itself and a 2.0s 48kHz stereo WAV
-      const f1 = join(framesDir, "f1.png");
-      const f2 = join(framesDir, "f2.png");
-      execFileSync(ffmpegBin, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=#1e3a8a:s=320x180:d=0.04", "-frames:v", "1", f1]);
-      execFileSync(ffmpegBin, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=#9d174d:s=320x180:d=0.04", "-frames:v", "1", f2]);
+        // 3 distinct brightly colored RGBA PNG scenes (2.0s each, 6.0s total) with fade transitions at 2.0s and 4.0s.
+        const pngRed = makeRgbaPng(width, height, [220, 40, 40, 255]);
+        const pngGreen = makeRgbaPng(width, height, [40, 210, 60, 255]);
+        const pngBlue = makeRgbaPng(width, height, [40, 80, 230, 255]);
+        expect(isValidPngBytes(pngRed)).toBe(true);
+        expect(isValidPngBytes(pngGreen)).toBe(true);
+        expect(isValidPngBytes(pngBlue)).toBe(true);
 
-      const wav = encodePcmToWav(new Uint8Array(48000 * 4 * 2), 48000, 2, 16);
-      await nodeFs.writeBytes(join(root, "master_audio.wav"), wav);
-      await nodeFs.writeBytes(
-        join(root, "concat.txt"),
-        new TextEncoder().encode("file 'frames/f1.png'\nduration 1.000000\nfile 'frames/f2.png'\nduration 1.000000\nfile 'frames/f2.png'\n"),
-      );
+        await nodeFs.writeBytes(join(framesDir, "f_00000_speech.png"), pngRed);
+        await nodeFs.writeBytes(join(framesDir, "f_00001_speech.png"), pngGreen);
+        await nodeFs.writeBytes(join(framesDir, "f_00002_speech.png"), pngBlue);
 
-      const outMp4 = join(root, "live_test.mp4");
-      execFileSync(
-        ffmpegBin,
-        [
-          "-y", "-hide_banner", "-loglevel", "error",
-          "-f", "concat", "-safe", "0", "-i", "concat.txt",
-          "-i", "master_audio.wav",
-          "-vf", "fps=30,format=yuv420p,fade=t=out:st=0.750:d=0.250,fade=t=in:st=1.000:d=0.250",
-          "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-pix_fmt", "yuv420p",
-          "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
-          "-movflags", "+faststart", "-shortest",
-          outMp4,
-        ],
-        { cwd: root },
-      );
+        const wav = encodePcmToWav(new Uint8Array(48000 * 4 * 6), 48000, 2, 16);
+        await nodeFs.writeBytes(join(root, "master_audio.wav"), wav);
+        await nodeFs.writeBytes(
+          join(root, "concat.txt"),
+          new TextEncoder().encode(
+            [
+              "file 'frames/f_00000_speech.png'",
+              "duration 2.000000",
+              "file 'frames/f_00001_speech.png'",
+              "duration 2.000000",
+              "file 'frames/f_00002_speech.png'",
+              "duration 2.000000",
+              "file 'frames/f_00002_speech.png'",
+            ].join("\n") + "\n",
+          ),
+        );
 
-      const probeJson = JSON.parse(
-        execFileSync(ffprobeBin, [
-          "-v", "error",
-          "-show_entries", "format=duration:stream=codec_type,codec_name,width,height,sample_rate,channels",
-          "-of", "json",
-          outMp4,
-        ]).toString("utf8"),
-      ) as {
-        streams: { codec_type: string; codec_name: string; width?: number; height?: number; sample_rate?: string; channels?: number }[];
-        format: { duration: string };
-      };
+        // Exact `-vf` filtergraph generated by `src-tauri/src/video.rs::build_video_filter_graph`
+        const vf = [
+          "fps=30",
+          "format=yuv420p",
+          "fade=t=out:st=1.750:d=0.250:enable='between(t\\,1.750\\,2.000)'",
+          "fade=t=in:st=2.000:d=0.250:enable='between(t\\,2.000\\,2.250)'",
+          "fade=t=out:st=3.750:d=0.250:enable='between(t\\,3.750\\,4.000)'",
+          "fade=t=in:st=4.000:d=0.250:enable='between(t\\,4.000\\,4.250)'",
+        ].join(",");
 
-      const vStream = probeJson.streams.find((s) => s.codec_type === "video");
-      const aStream = probeJson.streams.find((s) => s.codec_type === "audio");
-      expect(vStream?.codec_name).toBe("h264");
-      expect(vStream?.width).toBe(320);
-      expect(vStream?.height).toBe(180);
-      expect(aStream?.codec_name).toBe("aac");
-      expect(aStream?.sample_rate).toBe("48000");
-      expect(aStream?.channels).toBe(2);
-      expect(Number(probeJson.format.duration)).toBeCloseTo(2.0, 1);
+        const outMp4 = join(root, `live_test_${label}.mp4`);
+        execFileSync(
+          ffmpegBin,
+          [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "concat", "-safe", "0", "-i", "concat.txt",
+            "-i", "master_audio.wav",
+            "-vf", vf,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+            "-movflags", "+faststart", "-shortest",
+            outMp4,
+          ],
+          { cwd: root },
+        );
+
+        const probeJson = JSON.parse(
+          execFileSync(ffprobeBin, [
+            "-v", "error",
+            "-show_entries", "format=duration:stream=codec_type,codec_name,width,height,sample_rate,channels",
+            "-of", "json",
+            outMp4,
+          ]).toString("utf8"),
+        ) as {
+          streams: { codec_type: string; codec_name: string; width?: number; height?: number; sample_rate?: string; channels?: number }[];
+          format: { duration: string };
+        };
+
+        const vStream = probeJson.streams.find((s) => s.codec_type === "video");
+        const aStream = probeJson.streams.find((s) => s.codec_type === "audio");
+        expect(vStream?.codec_name).toBe("h264");
+        expect(vStream?.width).toBe(width);
+        expect(vStream?.height).toBe(height);
+        expect(aStream?.codec_name).toBe("aac");
+        expect(aStream?.sample_rate).toBe("48000");
+        expect(aStream?.channels).toBe(2);
+        expect(Number(probeJson.format.duration)).toBeCloseTo(6.0, 1);
+
+        // CRITICAL PIXEL CHECK: verify decoded MP4 frames are bright scene colors, NOT solid black (0,0,0)!
+        const [r1, g1, b1] = decodeMp4FrameCenterRgb(outMp4, width, height, 0.5);
+        expect(r1).toBeGreaterThan(180);
+        expect(g1).toBeLessThan(70);
+        expect(b1).toBeLessThan(70);
+
+        const [rf, gf, bf] = decodeMp4FrameCenterRgb(outMp4, width, height, 2.0);
+        expect(Math.max(rf, gf, bf)).toBeLessThan(20); // smooth fade-to-black dip right at boundary
+
+        const [r2, g2, b2] = decodeMp4FrameCenterRgb(outMp4, width, height, 3.0);
+        expect(g2).toBeGreaterThan(175);
+        expect(r2).toBeLessThan(70);
+        expect(b2).toBeLessThan(90);
+
+        const [r3, g3, b3] = decodeMp4FrameCenterRgb(outMp4, width, height, 5.2);
+        expect(b3).toBeGreaterThan(185);
+        expect(r3).toBeLessThan(70);
+        expect(g3).toBeLessThan(110);
+      }
     },
   );
 });

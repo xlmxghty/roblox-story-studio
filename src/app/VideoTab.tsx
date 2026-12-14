@@ -35,25 +35,57 @@ const TAB_BUTTON_KEY: Record<ReadinessTargetTab, Key> = {
   characters: "videoGoCharacters",
 };
 
-function loadHtmlImageFromBytes(bytes: Uint8Array, mime: ImageMime): Promise<LoadedImageAsset> {
+interface DecodedImageHandle {
+  asset: LoadedImageAsset;
+  revoke: () => void;
+}
+
+function loadHtmlImageFromBytes(bytes: Uint8Array, mime: ImageMime): Promise<DecodedImageHandle> {
   return new Promise((resolve, reject) => {
     const copy = new Uint8Array(bytes.byteLength);
     copy.set(bytes);
     const url = URL.createObjectURL(new Blob([copy], { type: mime }));
-    const img = new Image();
-    img.onload = () => {
-      const width = img.naturalWidth || img.width || 0;
-      const height = img.naturalHeight || img.height || 0;
-      const hasAlpha = detectImageHasAlpha(img, mime);
+    let revoked = false;
+    const revoke = () => {
+      if (revoked) return;
+      revoked = true;
       URL.revokeObjectURL(url);
-      resolve({ element: img, width, height, hasAlpha });
+    };
+    const img = new Image();
+    img.decoding = "async";
+    img.onload = () => {
+      const finalize = () => {
+        const width = img.naturalWidth || img.width || 0;
+        const height = img.naturalHeight || img.height || 0;
+        if (width <= 0 || height <= 0) {
+          revoke();
+          reject(new Error("Decoded image has zero dimensions"));
+          return;
+        }
+        const hasAlpha = detectImageHasAlpha(img, mime);
+        resolve({ asset: { element: img, width, height, hasAlpha }, revoke });
+      };
+      if (typeof img.decode === "function") {
+        img.decode().then(finalize, finalize);
+      } else {
+        finalize();
+      }
     };
     img.onerror = () => {
-      URL.revokeObjectURL(url);
+      revoke();
       reject(new Error("Failed to decode image"));
     };
     img.src = url;
   });
+}
+
+function hasRealCanvas2d(): boolean {
+  if (typeof document === "undefined") return false;
+  try {
+    return document.createElement("canvas").getContext("2d") !== null;
+  } catch {
+    return false;
+  }
 }
 
 function useLinePreviewAudio(dir: string, relPath: string | null): string | null {
@@ -232,6 +264,7 @@ export function VideoTab(props: {
   useEffect(() => {
     if (!backgroundManifest) return;
     let alive = true;
+    const revokers: (() => void)[] = [];
 
     for (const [locId, entry] of Object.entries(backgroundManifest.locations)) {
       if (!entry.active || !backgroundFileExists[locId]) continue;
@@ -239,8 +272,13 @@ export function VideoTab(props: {
       void repo
         .readBytes(dir, active.file)
         .then((bytes) => loadHtmlImageFromBytes(bytes, active.mime))
-        .then((loaded) => {
-          if (alive) setBgAssets((prev) => ({ ...prev, [locId]: loaded }));
+        .then((handle) => {
+          if (!alive) {
+            handle.revoke();
+            return;
+          }
+          revokers.push(handle.revoke);
+          setBgAssets((prev) => ({ ...prev, [locId]: handle.asset }));
         })
         .catch(() => {
           /* ignore unreadable or headless-undecodable image */
@@ -251,10 +289,14 @@ export function VideoTab(props: {
       void repo
         .readBytes(dir, ch.image.file)
         .then((bytes) => loadHtmlImageFromBytes(bytes, ch.image.mime))
-        .then((loaded) => {
-          if (!alive) return;
-          setCharAssets((prev) => ({ ...prev, [ch.id]: loaded }));
-          setCharHasAlpha((prev) => ({ ...prev, [ch.id]: loaded.hasAlpha }));
+        .then((handle) => {
+          if (!alive) {
+            handle.revoke();
+            return;
+          }
+          revokers.push(handle.revoke);
+          setCharAssets((prev) => ({ ...prev, [ch.id]: handle.asset }));
+          setCharHasAlpha((prev) => ({ ...prev, [ch.id]: handle.asset.hasAlpha }));
         })
         .catch(() => {
           /* keep mime-based fallback */
@@ -263,6 +305,7 @@ export function VideoTab(props: {
 
     return () => {
       alive = false;
+      for (const revoke of revokers) revoke();
     };
   }, [repo, dir, backgroundManifest, backgroundFileExists, charSignature]);
 
@@ -448,7 +491,59 @@ export function VideoTab(props: {
     setExporting(true);
     setExportProgress({ jobId: "", stage: "checking", percent: 0 });
 
+    const tempRevokers: (() => void)[] = [];
     try {
+      const resolvedBgAssets: Record<string, LoadedImageAsset> = { ...bgAssets };
+      const resolvedCharAssets: Record<string, LoadedImageAsset> = { ...charAssets };
+      const resolvedCharHasAlpha: Record<string, boolean> = { ...charHasAlpha };
+
+      // Ensure every scene background and mapped character image is fully decoded before rendering frames,
+      // preventing blank/fallback frames if Export is clicked right after opening the Video tab.
+      if (hasRealCanvas2d()) {
+        const loadJobs: Promise<void>[] = [];
+        const neededLocIds = new Set(timeline.scenes.map((s) => s.locationId));
+        for (const locId of neededLocIds) {
+          const existing = resolvedBgAssets[locId];
+          if (existing && existing.width > 0 && existing.height > 0) continue;
+          const active = backgroundManifest?.locations[locId]?.active;
+          if (!active) continue;
+          loadJobs.push(
+            repo
+              .readBytes(dir, active.file)
+              .then((bytes) => loadHtmlImageFromBytes(bytes, active.mime))
+              .then((handle) => {
+                tempRevokers.push(handle.revoke);
+                resolvedBgAssets[locId] = handle.asset;
+              })
+              .catch(() => undefined),
+          );
+        }
+
+        const neededProjCharIds = new Set<string>();
+        for (const ac of analysis.characters) {
+          if (ac.imageCharacterId) neededProjCharIds.add(ac.imageCharacterId);
+        }
+        for (const ch of data.characters) {
+          if (!neededProjCharIds.has(ch.id)) continue;
+          const existing = resolvedCharAssets[ch.id];
+          if (existing && existing.width > 0 && existing.height > 0) continue;
+          loadJobs.push(
+            repo
+              .readBytes(dir, ch.image.file)
+              .then((bytes) => loadHtmlImageFromBytes(bytes, ch.image.mime))
+              .then((handle) => {
+                tempRevokers.push(handle.revoke);
+                resolvedCharAssets[ch.id] = handle.asset;
+                resolvedCharHasAlpha[ch.id] = handle.asset.hasAlpha;
+              })
+              .catch(() => undefined),
+          );
+        }
+        if (loadJobs.length > 0) {
+          await Promise.all(loadJobs);
+        }
+      }
+
       const res = await exportProjectVideo({
         dir,
         project: data,
@@ -459,9 +554,9 @@ export function VideoTab(props: {
         subtitlePosition,
         fs: platform.fs,
         transport: platform.videoExport,
-        bgAssets,
-        charAssets,
-        charHasAlpha,
+        bgAssets: resolvedBgAssets,
+        charAssets: resolvedCharAssets,
+        charHasAlpha: resolvedCharHasAlpha,
         missingBackgroundLabel: t("videoMissingBgCanvas"),
         signal: ctrl.signal,
         onProgress: (p) => setExportProgress(p),
@@ -484,6 +579,7 @@ export function VideoTab(props: {
         setExportMsg({ ok: false, text: err(e) });
       }
     } finally {
+      for (const revoke of tempRevokers) revoke();
       setExporting(false);
       exportAbortRef.current = null;
     }
