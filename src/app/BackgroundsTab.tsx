@@ -178,7 +178,7 @@ function LocationBackgroundCard(props: {
         )}
 
         {active && (
-          <p className="muted small" style={{ marginBottom: 6 }}>
+          <p className="muted small" style={{ marginBottom: 6 }} data-testid="bg-active-meta">
             {[dims, active.aspectRatio, active.mime.replace("image/", "").toUpperCase(), sourceLabel]
               .filter(Boolean)
               .join(" · ")}

@@ -159,7 +159,8 @@ describe("UI: Backgrounds tab", () => {
     await user.click(within(cinemaCard).getByText("История версий (1)"));
     await user.click(within(cinemaCard).getByRole("button", { name: "Восстановить" }));
     await waitFor(() => {
-      expect(within(cinemaCard).getByText(/1920×1080/)).toBeTruthy();
+      expect(within(cinemaCard).getByTestId("bg-active-meta").textContent).toContain("1920×1080");
+      expect((within(cinemaCard).getByRole("button", { name: "Удалить" }) as HTMLButtonElement).disabled).toBe(false);
     });
 
     // 6. Delete active background with confirmation -> status becomes "Нет фона", history preserved
