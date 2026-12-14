@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnalysisCancelled, DEFAULT_GEMINI_MODEL } from "../core/analysis/gemini";
 import { generateStoryScript } from "../core/generator/engine";
+import type { ChapterManifest } from "../core/chapters/types";
 import type { StoryBibleState } from "../core/generator/types";
 import { assertValidImage } from "../core/images";
 import { join } from "../core/fs";
@@ -13,6 +14,7 @@ import { baseName } from "./NewProjectScreen";
 import { AnalysisTab } from "./AnalysisTab";
 import { AudioTab } from "./AudioTab";
 import { BackgroundsTab } from "./BackgroundsTab";
+import { ChaptersTab } from "./ChaptersTab";
 import { VideoTab } from "./VideoTab";
 
 type SaveState = "saved" | "saving" | "unsaved" | "error";
@@ -60,17 +62,27 @@ function CharacterCard(props: {
   );
 }
 
-export function ProjectScreen(props: { dir: string; onBack: () => void; onOpenSettings?: () => void }) {
+export function ProjectScreen(props: {
+  dir: string;
+  initialTab?: "video";
+  initialVideoMode?: "trailer";
+  onBack: () => void;
+  onOpenSettings?: () => void;
+}) {
   const { repo, platform, t, err, confirm } = useApp();
   const { dir } = props;
   const [project, setProject] = useState<LoadedProject | null>(null);
   const [data, setData] = useState<ProjectData | null>(null);
   const [text, setText] = useState("");
-  const [tab, setTab] = useState<"script" | "analysis" | "backgrounds" | "audio" | "video" | "characters">("script");
+  const [tab, setTab] = useState<"script" | "chapters" | "analysis" | "backgrounds" | "audio" | "video" | "characters">(
+    props.initialTab ?? "script",
+  );
   const [save, setSave] = useState<SaveState>("saved");
   const [message, setMessage] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [bibleState, setBibleState] = useState<StoryBibleState | null>(null);
+  const [chapterManifest, setChapterManifest] = useState<ChapterManifest | null>(null);
+  const [voiceChapterReq, setVoiceChapterReq] = useState<number | null>(null);
   const [bibleCorrupt, setBibleCorrupt] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [resumeError, setResumeError] = useState<string | null>(null);
@@ -86,15 +98,17 @@ export function ProjectScreen(props: { dir: string; onBack: () => void; onOpenSe
     Promise.all([
       repo.load(dir),
       repo.loadStoryBible(dir),
+      repo.loadChapterManifest(dir).catch(() => null),
       platform.fs.exists(join(dir, "script/story-bible.json")).catch(() => false),
     ])
-      .then(([p, bState, bibleExists]) => {
+      .then(([p, bState, chapMf, bibleExists]) => {
         if (!alive) return;
         setProject(p);
         setData(p.data);
         setText(p.scriptText);
         setTitle(p.data.name);
         setBibleState(bState);
+        setChapterManifest(chapMf);
         setBibleCorrupt(bibleExists && bState === null);
       })
       .catch((e) => alive && setMessage(err(e)));
@@ -306,7 +320,23 @@ export function ProjectScreen(props: { dir: string; onBack: () => void; onOpenSe
 
       {project.recovered && <p className="notice">{t("recoveredNotice")}</p>}
       {bibleCorrupt && <p className="notice" role="alert">{t("genResumeCorrupt")}</p>}
-      {bibleState &&
+      {chapterManifest &&
+        chapterManifest.chapters.some((c) => c.status !== "completed") &&
+        tab !== "chapters" && (
+          <div className="notice resume-banner" role="status">
+            <span>
+              {t("chapResumeBanner", {
+                done: chapterManifest.chapters.filter((c) => c.status === "completed").length,
+                total: chapterManifest.chapters.length,
+              })}
+            </span>
+            <button className="btn primary" onClick={() => setTab("chapters")}>
+              {t("tabChapters")}
+            </button>
+          </div>
+        )}
+      {!chapterManifest &&
+        bibleState &&
         (bibleState.status === "in_progress" || bibleState.status === "failed" || bibleState.status === "cancelled") &&
         bibleState.completedScenes.length < bibleState.bible.scenes.length && (
           <div className="notice resume-banner" role="status">
@@ -346,6 +376,11 @@ export function ProjectScreen(props: { dir: string; onBack: () => void; onOpenSe
         <button role="tab" aria-selected={tab === "script"} className={tab === "script" ? "tab active" : "tab"} onClick={() => setTab("script")}>
           {t("tabScript")}
         </button>
+        {(chapterManifest !== null || data.contentMode === "long_20m" || data.contentMode === "long_40m") && (
+          <button role="tab" aria-selected={tab === "chapters"} className={tab === "chapters" ? "tab active" : "tab"} onClick={() => setTab("chapters")}>
+            {t("tabChapters")} ({chapterManifest?.chapters.length ?? (data.contentMode === "long_40m" ? 8 : 4)})
+          </button>
+        )}
         <button role="tab" aria-selected={tab === "analysis"} className={tab === "analysis" ? "tab active" : "tab"} onClick={() => setTab("analysis")}>
           {t("tabAnalysis")}
         </button>
@@ -375,15 +410,50 @@ export function ProjectScreen(props: { dir: string; onBack: () => void; onOpenSe
         </div>
       )}
 
+      {tab === "chapters" && (
+        <ChaptersTab
+          dir={dir}
+          data={data}
+          onProjectUpdated={(nextData, nextScript, nextBible, nextChapters) => {
+            setData(nextData);
+            setText(nextScript);
+            setBibleState(nextBible);
+            setChapterManifest(nextChapters);
+            setAnalysisRev((r) => r + 1);
+          }}
+          onVoiceChapter={(chapterIdx) => {
+            setVoiceChapterReq(chapterIdx);
+            setTab("audio");
+          }}
+          onOpenSettings={props.onOpenSettings}
+        />
+      )}
+
       {tab === "analysis" && (
         <AnalysisTab key={analysisRev} dir={dir} data={data} flushScript={flush} onData={setData} onScriptText={setText} />
       )}
 
       {tab === "backgrounds" && <BackgroundsTab key={analysisRev} dir={dir} format={data.format} />}
 
-      {tab === "audio" && <AudioTab key={analysisRev} dir={dir} onOpenSettings={props.onOpenSettings} />}
+      {tab === "audio" && (
+        <AudioTab
+          key={analysisRev}
+          dir={dir}
+          voiceChapterRequest={voiceChapterReq}
+          onVoiceChapterHandled={() => setVoiceChapterReq(null)}
+          onOpenSettings={props.onOpenSettings}
+        />
+      )}
 
-      {tab === "video" && <VideoTab key={analysisRev} dir={dir} data={data} onNavigateTab={setTab} />}
+      {tab === "video" && (
+        <VideoTab
+          key={analysisRev}
+          dir={dir}
+          data={data}
+          initialMode={props.initialVideoMode}
+          onNavigateTab={setTab}
+        />
+      )}
 
       {tab === "characters" && (
         <div>

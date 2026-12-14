@@ -11,7 +11,7 @@ type View =
   | { name: "new" }
   | { name: "generate" }
   | { name: "settings" }
-  | { name: "project"; dir: string };
+  | { name: "project"; dir: string; initialTab?: "video"; initialVideoMode?: "trailer" };
 
 export function App() {
   const { t } = useApp();
@@ -49,12 +49,17 @@ export function App() {
             onCancel={() => go({ name: "projects" })}
             onOpenSettings={() => go({ name: "settings" })}
             onCreated={(dir) => go({ name: "project", dir })}
+            onOpenShortsTrailer={(dir) =>
+              go({ name: "project", dir, initialTab: "video", initialVideoMode: "trailer" })
+            }
           />
         )}
         {view.name === "project" && (
           <ProjectScreen
-            key={view.dir}
+            key={`${view.dir}:${view.initialTab ?? ""}:${view.initialVideoMode ?? ""}`}
             dir={view.dir}
+            initialTab={view.initialTab}
+            initialVideoMode={view.initialVideoMode}
             onBack={() => go({ name: "projects" })}
             onOpenSettings={() => go({ name: "settings" })}
           />

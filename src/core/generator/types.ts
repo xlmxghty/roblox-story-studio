@@ -1,7 +1,45 @@
 import type { Emotion, LineKind, Transition } from "../analysis/types";
-import type { Lang, VideoFormat } from "../types";
+import type { ContentMode, Lang, VideoFormat } from "../types";
 
 export type StoryGenre = "drama" | "horror" | "comedy" | "romance" | "mystery" | "adventure" | "fantasy" | "custom";
+
+export type StoryLengthMode = "standard" | "long_20m" | "long_40m";
+
+export type ChapterArcRole =
+  | "ch4_1_intro_hook"
+  | "ch4_2_rising_conflict"
+  | "ch4_3_complications_twists"
+  | "ch4_4_climax_resolution"
+  | "ch8_1_world_intro"
+  | "ch8_2_conflict_start"
+  | "ch8_3_first_consequences"
+  | "ch8_4_new_obstacles"
+  | "ch8_5_converging_subplots"
+  | "ch8_6_major_twist"
+  | "ch8_7_pre_climax"
+  | "ch8_8_climax_finale";
+
+export interface KeyStoryItem {
+  name: string;
+  description: string;
+  holderOrLocation: string;
+}
+
+export interface ChapterPlanItem {
+  /** 1-based chapter index (1..4 for 20 min, 1..8 for 40 min). */
+  index: number;
+  role: ChapterArcRole;
+  title: string;
+  summary: string;
+  keyEvents: string[];
+  conflictFocus: string;
+  /** Explicit forward plot movement required in this chapter (anti-padding guard). */
+  newPlotProgress: string;
+  /** 1-based scene indices from StoryBible.scenes belonging to this chapter. */
+  sceneIndices: number[];
+  targetDurationSec: number;
+  targetWords: number;
+}
 
 export interface StoryGenerationParams {
   /** User's story idea or brief premise. */
@@ -19,6 +57,8 @@ export interface StoryGenerationParams {
   includeNarrator?: boolean;
   /** Extra user preferences (tone, age rating, specific plot twists, etc.). */
   notes?: string;
+  /** V4 content generation mode (`standard` by default; `long_20m` = 4 chapters, `long_40m` = 8 chapters). */
+  contentMode?: StoryLengthMode;
 }
 
 export interface BibleCharacter {
@@ -28,6 +68,11 @@ export interface BibleCharacter {
   traits: string;
   relationships: string;
   speechStyle: string;
+  /** Optional extended V4 Story Bible fields for long-form consistency. */
+  motivation?: string;
+  secrets?: string;
+  knownInfo?: string;
+  currentGoal?: string;
 }
 
 export interface BibleLocation {
@@ -55,6 +100,14 @@ export interface StoryBible {
   characters: BibleCharacter[];
   locations: BibleLocation[];
   scenes: ScenePlanItem[];
+  /** Extended V4 Story Bible metadata for 20-min and 40-min multi-chapter stories. */
+  contentMode?: ContentMode;
+  worldDescription?: string;
+  centralConflict?: string;
+  climaxSummary?: string;
+  resolutionSummary?: string;
+  initialItems?: KeyStoryItem[];
+  chapters?: ChapterPlanItem[];
 }
 
 export type GenerationStatus = "planned" | "in_progress" | "completed" | "failed" | "cancelled";

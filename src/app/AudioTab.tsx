@@ -11,11 +11,14 @@ import { createDefaultAudioManifest, resolveVoiceForLine, synthesizeLine } from 
 import { migrateLegacyGeminiKey, selectAvailableProject } from "../core/audio/geminiProjects";
 import { PIPER_VOICE_CATALOG } from "../core/audio/piperCatalog";
 import {
+  buildFailedLinesRetryQueue,
   normalizeRecoveredQueue,
   runAudioQueue,
   synthesizeGeminiTtsDirect,
   type AudioQueueState,
 } from "../core/audio/queue";
+import { computeChapterAudioStats } from "../core/chapters/manager";
+import type { ChapterManifest } from "../core/chapters/types";
 import {
   DEFAULT_PIPER_SPEED,
   DEFAULT_TTS_MODEL,
@@ -133,12 +136,18 @@ function AudioLineCard(props: {
   );
 }
 
-export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
+export function AudioTab(props: {
+  dir: string;
+  voiceChapterRequest?: number | null;
+  onVoiceChapterHandled?: () => void;
+  onOpenSettings?: () => void;
+}) {
   const { repo, platform, t, err } = useApp();
   const { dir } = props;
 
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [manifest, setManifest] = useState<AudioManifest | null>(null);
+  const [chapterManifest, setChapterManifest] = useState<ChapterManifest | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [hasKey, setHasKey] = useState<boolean | null>(null);
   const [statuses, setStatuses] = useState<Record<string, LineAudioStatus>>({});
@@ -187,18 +196,21 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
       repo.loadAnalysis(dir),
       repo.loadAudioManifest(dir),
       repo.loadAudioQueue(dir).catch(() => null),
+      repo.loadChapterManifest(dir).catch(() => null),
       migrateLegacyGeminiKey(platform.secrets, platform.settings).catch(() => []),
       platform.secrets.has("gemini_api_key").catch(() => false),
     ])
-      .then(async ([an, mf, savedQueue, projects, legacyKeyOk]) => {
+      .then(async ([an, mf, savedQueue, chapMf, projects, legacyKeyOk]) => {
         if (!alive) return;
         const effectiveManifest: AudioManifest = mf
           ? { ...mf, model: DEFAULT_TTS_MODEL }
           : createDefaultAudioManifest();
         setAnalysis(an);
         setManifest(effectiveManifest);
+        setChapterManifest(chapMf);
         setHasKey(legacyKeyOk || projects.some((p) => p.enabled));
-        if (savedQueue && savedQueue.lineIds.length > 0 && savedQueue.status !== "completed") {
+        const hasFailedLines = savedQueue ? Object.keys(savedQueue.failedLines).length > 0 : false;
+        if (savedQueue && savedQueue.lineIds.length > 0 && (savedQueue.status !== "completed" || hasFailedLines)) {
           setQueueState(normalizeRecoveredQueue(savedQueue, new Date().toISOString()));
         } else {
           setQueueState(null);
@@ -315,12 +327,19 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
     }
   }
 
-  async function runBatch(force: boolean, resumeState?: AudioQueueState) {
+  async function runBatch(
+    force: boolean,
+    resumeState?: AudioQueueState,
+    scopeLineIds?: ReadonlySet<string>,
+    chapterIndex?: number,
+  ) {
     if (!analysis || !manifest) return;
     setErrorMsg(null);
     setStatusMsg(null);
 
-    const eligibleLines = analysis.lines.filter((l) => l.included && resolveVoiceForLine(l, manifest));
+    const eligibleLines = analysis.lines.filter(
+      (l) => (!scopeLineIds || scopeLineIds.has(l.id)) && l.included && resolveVoiceForLine(l, manifest),
+    );
     const needsGeminiKey = eligibleLines.some((l) => resolveVoiceEngine(resolveVoiceForLine(l, manifest)) === "gemini");
     if (needsGeminiKey) {
       const projects = await migrateLegacyGeminiKey(platform.secrets, platform.settings).catch(() => []);
@@ -356,6 +375,8 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
         piper: platform.piper,
         resumeState,
         mode: force ? "all" : "missing_or_stale",
+        scopeLineIds,
+        chapterIndex,
         sleep: platform.sleep,
         control: {
           isPaused: () => pausedRef.current,
@@ -461,6 +482,15 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
     }
   }
 
+  useEffect(() => {
+    if (!loaded || !props.voiceChapterRequest || !chapterManifest || batchBusy) return;
+    const ch = chapterManifest.chapters.find((c) => c.index === props.voiceChapterRequest);
+    props.onVoiceChapterHandled?.();
+    if (ch && ch.lineIds.length > 0) {
+      void runBatch(false, undefined, new Set(ch.lineIds), ch.index);
+    }
+  }, [loaded, props.voiceChapterRequest, chapterManifest, batchBusy]); // eslint-disable-line react-hooks/exhaustive-deps
+
   if (!loaded) return <p className="muted">{t("loadingProjects")}</p>;
   if (!analysis || !manifest) {
     return (
@@ -477,6 +507,10 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
   const missingCount = statusValues.filter((s) => s === "missing").length;
   const remainingCount = staleCount + missingCount;
   const pct = progress && progress.total > 0 ? Math.min(100, Math.round((progress.done / progress.total) * 100)) : 0;
+  const chapterAudioStats = chapterManifest
+    ? computeChapterAudioStats(chapterManifest, analysis, manifest, undefined, statuses)
+    : [];
+  const failedCount = queueState ? Object.keys(queueState.failedLines).length : 0;
 
   return (
     <div>
@@ -653,12 +687,56 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
           <button className="btn" disabled={batchBusy || busyLineId !== null} onClick={() => void runBatch(true)}>
             {t("audioSynthesizeAll")}
           </button>
+          {!batchBusy && queueState && failedCount > 0 && (
+            <button
+              className="btn"
+              disabled={busyLineId !== null}
+              onClick={() => void runBatch(false, buildFailedLinesRetryQueue(queueState))}
+            >
+              {t("audioRetryFailedBtn", { n: failedCount })}
+            </button>
+          )}
           {batchBusy && (!queueState || queueState.lineIds.length === 0) && (
             <button className="btn" onClick={stopQueue}>
               {t("genStop")}
             </button>
           )}
         </div>
+
+        {chapterManifest && chapterAudioStats.length > 0 && (
+          <div style={{ marginTop: 12 }} data-testid="audio-chapters-progress">
+            <strong className="small">{t("audioChaptersTitle")}</strong>
+            {chapterManifest.chapters.map((ch) => {
+              const st = chapterAudioStats.find((s) => s.chapterIndex === ch.index);
+              if (!st || ch.lineIds.length === 0) return null;
+              return (
+                <div
+                  className="row between wrap"
+                  key={ch.index}
+                  style={{ marginTop: 6 }}
+                  data-testid={`audio-chapter-row-${ch.index}`}
+                >
+                  <span className="small">
+                    {t("audioChapterRow", {
+                      n: ch.index,
+                      title: ch.title,
+                      ready: st.readyWavCount,
+                      total: st.totalVoicedTargets,
+                      sec: st.effectiveDurationSec,
+                    })}
+                  </span>
+                  <button
+                    className="btn"
+                    disabled={batchBusy || busyLineId !== null || st.isFullyVoiced}
+                    onClick={() => void runBatch(false, undefined, new Set(ch.lineIds), ch.index)}
+                  >
+                    {t("chapVoiceChapterBtn")}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         {batchBusy && progress && (
           <div style={{ marginTop: 8 }}>

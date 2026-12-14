@@ -16,6 +16,9 @@ function Card({ p, onOpen }: { p: ProjectSummary; onOpen: () => void }) {
         <div className="meta">
           <span className="badge">{p.language.toUpperCase()}</span>
           <span className="badge">{p.format}</span>
+          {p.contentMode === "long_20m" && <span className="badge">{t("badgeModeLong20")}</span>}
+          {p.contentMode === "long_40m" && <span className="badge">{t("badgeModeLong40")}</span>}
+          {p.contentMode === "shorts_trailer" && <span className="badge">{t("badgeModeShorts")}</span>}
           <span className="badge muted">{p.status === "analyzed" ? t("statusAnalyzed") : t("statusDraft")}</span>
           {p.recovered && <span className="badge warn">{t("recoveredBadge")}</span>}
         </div>

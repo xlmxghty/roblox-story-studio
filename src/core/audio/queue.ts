@@ -64,6 +64,8 @@ export interface AudioQueueState {
   activeLineId?: string;
   currentRequestState?: AudioQueueRequestState;
   nextAllowedAt?: string;
+  /** Optional chapter scope (1-based) when voicing a single chapter in V4 long stories. */
+  chapterIndex?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -87,6 +89,10 @@ export interface RunAudioQueueOptions {
   /** Existing queue state to resume, OR pass `mode` to create a fresh queue. */
   resumeState?: AudioQueueState;
   mode?: AudioQueueMode;
+  /** Optional subset of line IDs to synthesize (e.g. a single chapter in 20m/40m stories). */
+  scopeLineIds?: ReadonlySet<string>;
+  /** Optional 1-based chapter label stored in `AudioQueueState` for UI progress display. */
+  chapterIndex?: number;
   control?: AudioQueueControl;
   /** Max retries for transient 5xx/network/rate-limit errors (default: 3). */
   maxTransientRetries?: number;
@@ -134,12 +140,14 @@ export async function buildQueueLineIds(opts: {
   fs: FileSystem;
   mode: AudioQueueMode;
   sampleRate?: number;
+  scopeLineIds?: ReadonlySet<string>;
 }): Promise<string[]> {
   const sampleRate = opts.sampleRate ?? DEFAULT_TTS_SAMPLE_RATE;
   const model = opts.manifest.model.trim() || DEFAULT_TTS_MODEL;
   const ids: string[] = [];
 
   for (const line of opts.analysis.lines) {
+    if (opts.scopeLineIds && !opts.scopeLineIds.has(line.id)) continue;
     if (!line.included || !line.speakerId) continue;
     const voice = resolveVoiceForLine(line, opts.manifest);
     if (!voice) continue;
@@ -177,6 +185,28 @@ export function normalizeRecoveredQueue(state: AudioQueueState, nowIso: string):
     ...state,
     status: "paused",
     pauseCode: state.pauseCode ?? "interrupted",
+    currentRequestState: "idle",
+    activeLineId: undefined,
+    updatedAt: nowIso,
+  };
+}
+
+/**
+ * Creates a resumable queue targeting ONLY the failed lines from a previous run
+ * so already-voiced WAVs are never re-synthesized.
+ */
+export function buildFailedLinesRetryQueue(
+  prevState: AudioQueueState,
+  nowIso = new Date().toISOString(),
+): AudioQueueState {
+  const failedIds = prevState.lineIds.filter((id) => Boolean(prevState.failedLines[id]));
+  return {
+    ...prevState,
+    pendingLineIds: [...failedIds],
+    failedLines: {},
+    status: failedIds.length === 0 ? "completed" : "paused",
+    pauseCode: failedIds.length === 0 ? undefined : "user_paused",
+    pauseReason: undefined,
     currentRequestState: "idle",
     activeLineId: undefined,
     updatedAt: nowIso,
@@ -239,6 +269,7 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
       manifest,
       fs: opts.fs,
       mode,
+      scopeLineIds: opts.scopeLineIds,
     });
     const ts = nowIso();
     state = {
@@ -251,6 +282,7 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
       failedLines: {},
       status: lineIds.length === 0 ? "completed" : "running",
       currentRequestState: "idle",
+      ...(opts.chapterIndex !== undefined ? { chapterIndex: opts.chapterIndex } : {}),
       createdAt: ts,
       updatedAt: ts,
     };

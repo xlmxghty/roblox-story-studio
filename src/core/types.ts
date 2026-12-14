@@ -1,5 +1,6 @@
 export type Lang = "ru" | "en";
 export type VideoFormat = "16:9" | "9:16";
+export type ContentMode = "standard" | "shorts_trailer" | "long_20m" | "long_40m";
 export type ScriptSource = "paste" | "txt" | "docx" | "generated";
 export type ImageMime = "image/png" | "image/jpeg" | "image/webp";
 export type ProjectStatus = "draft" | "analyzed";
@@ -45,6 +46,8 @@ export interface ProjectData {
   name: string;
   language: Lang;
   format: VideoFormat;
+  /** Optional V4 content mode (`standard` when omitted on existing projects). */
+  contentMode?: ContentMode;
   status: ProjectStatus;
   createdAt: string;
   updatedAt: string;
@@ -68,6 +71,7 @@ export interface ProjectSummary {
   name: string;
   language: Lang;
   format: VideoFormat;
+  contentMode?: ContentMode;
   status: ProjectStatus;
   updatedAt: string;
   characterCount: number;

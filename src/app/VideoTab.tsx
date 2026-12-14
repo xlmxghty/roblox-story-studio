@@ -5,7 +5,9 @@ import { createDefaultAudioManifest } from "../core/audio/engine";
 import type { AudioManifest } from "../core/audio/types";
 import { createDefaultBackgroundManifest } from "../core/backgrounds/engine";
 import type { BackgroundManifest } from "../core/backgrounds/types";
+import type { ChapterManifest } from "../core/chapters/types";
 import { join } from "../core/fs";
+import type { StoryBible } from "../core/generator/types";
 import { slugify } from "../core/repository";
 import type { ImageMime, ProjectData } from "../core/types";
 import { detectImageHasAlpha, renderVideoFrame, type LoadedImageAsset } from "../core/video/compositor";
@@ -26,6 +28,7 @@ import {
 import type { Key } from "../i18n";
 import { useApp } from "./context";
 import { Segmented } from "./Segmented";
+import { ShortsPanel } from "./ShortsPanel";
 
 const TAB_BUTTON_KEY: Record<ReadinessTargetTab, Key> = {
   script: "videoGoScript",
@@ -123,12 +126,16 @@ function useLinePreviewAudio(dir: string, relPath: string | null): string | null
 export function VideoTab(props: {
   dir: string;
   data: ProjectData;
+  initialMode?: "full" | "trailer" | "factory";
   onNavigateTab?: (tab: ReadinessTargetTab) => void;
 }) {
   const { repo, platform, t, err, confirm } = useApp();
   const { dir, data, onNavigateTab } = props;
 
+  const [videoSubMode, setVideoSubMode] = useState<"full" | "trailer" | "factory">(props.initialMode ?? "full");
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
+  const [bible, setBible] = useState<StoryBible | null>(null);
+  const [chapterManifest, setChapterManifest] = useState<ChapterManifest | null>(null);
   const [audioManifest, setAudioManifest] = useState<AudioManifest | null>(null);
   const [backgroundManifest, setBackgroundManifest] = useState<BackgroundManifest | null>(null);
   const [audioFileExists, setAudioFileExists] = useState<Record<string, boolean>>({});
@@ -193,8 +200,10 @@ export function VideoTab(props: {
       repo.loadAnalysis(dir),
       repo.loadAudioManifest(dir),
       repo.loadBackgroundManifest(dir),
+      repo.loadStoryBible(dir).catch(() => null),
+      repo.loadChapterManifest(dir).catch(() => null),
     ])
-      .then(async ([an, audioMf, bgMf]) => {
+      .then(async ([an, audioMf, bgMf, bibleSt, chapMf]) => {
         if (!alive) return;
         const resolvedAudio = audioMf ?? createDefaultAudioManifest();
         const resolvedBg = bgMf ?? createDefaultBackgroundManifest();
@@ -241,6 +250,8 @@ export function VideoTab(props: {
 
         if (!alive) return;
         setAnalysis(an);
+        setBible(bibleSt?.bible ?? null);
+        setChapterManifest(chapMf);
         setAudioManifest(resolvedAudio);
         setBackgroundManifest(resolvedBg);
         setAudioFileExists(nextAudioExists);
@@ -474,6 +485,66 @@ export function VideoTab(props: {
     }
   }
 
+  const ensureExportAssets = useCallback(async () => {
+    const tempRevokers: (() => void)[] = [];
+    const resolvedBgAssets: Record<string, LoadedImageAsset> = { ...bgAssets };
+    const resolvedCharAssets: Record<string, LoadedImageAsset> = { ...charAssets };
+    const resolvedCharHasAlpha: Record<string, boolean> = { ...charHasAlpha };
+
+    if (analysis && hasRealCanvas2d()) {
+      const loadJobs: Promise<void>[] = [];
+      for (const loc of analysis.locations) {
+        const existing = resolvedBgAssets[loc.id];
+        if (existing && existing.width > 0 && existing.height > 0) continue;
+        const active = backgroundManifest?.locations[loc.id]?.active;
+        if (!active) continue;
+        loadJobs.push(
+          repo
+            .readBytes(dir, active.file)
+            .then((bytes) => loadHtmlImageFromBytes(bytes, active.mime))
+            .then((handle) => {
+              tempRevokers.push(handle.revoke);
+              resolvedBgAssets[loc.id] = handle.asset;
+            })
+            .catch(() => undefined),
+        );
+      }
+
+      const neededProjCharIds = new Set<string>();
+      for (const ac of analysis.characters) {
+        if (ac.imageCharacterId) neededProjCharIds.add(ac.imageCharacterId);
+      }
+      for (const ch of data.characters) {
+        if (!neededProjCharIds.has(ch.id)) continue;
+        const existing = resolvedCharAssets[ch.id];
+        if (existing && existing.width > 0 && existing.height > 0) continue;
+        loadJobs.push(
+          repo
+            .readBytes(dir, ch.image.file)
+            .then((bytes) => loadHtmlImageFromBytes(bytes, ch.image.mime))
+            .then((handle) => {
+              tempRevokers.push(handle.revoke);
+              resolvedCharAssets[ch.id] = handle.asset;
+              resolvedCharHasAlpha[ch.id] = handle.asset.hasAlpha;
+            })
+            .catch(() => undefined),
+        );
+      }
+      if (loadJobs.length > 0) {
+        await Promise.all(loadJobs);
+      }
+    }
+
+    return {
+      bgAssets: resolvedBgAssets,
+      charAssets: resolvedCharAssets,
+      charHasAlpha: resolvedCharHasAlpha,
+      revokeAll: () => {
+        for (const revoke of tempRevokers) revoke();
+      },
+    };
+  }, [analysis, bgAssets, charAssets, charHasAlpha, backgroundManifest, repo, dir, data.characters]);
+
   async function onExportMp4() {
     if (!analysis || !platform.videoExport) return;
     setErrorMsg(null);
@@ -491,59 +562,8 @@ export function VideoTab(props: {
     setExporting(true);
     setExportProgress({ jobId: "", stage: "checking", percent: 0 });
 
-    const tempRevokers: (() => void)[] = [];
+    const resolved = await ensureExportAssets();
     try {
-      const resolvedBgAssets: Record<string, LoadedImageAsset> = { ...bgAssets };
-      const resolvedCharAssets: Record<string, LoadedImageAsset> = { ...charAssets };
-      const resolvedCharHasAlpha: Record<string, boolean> = { ...charHasAlpha };
-
-      // Ensure every scene background and mapped character image is fully decoded before rendering frames,
-      // preventing blank/fallback frames if Export is clicked right after opening the Video tab.
-      if (hasRealCanvas2d()) {
-        const loadJobs: Promise<void>[] = [];
-        const neededLocIds = new Set(timeline.scenes.map((s) => s.locationId));
-        for (const locId of neededLocIds) {
-          const existing = resolvedBgAssets[locId];
-          if (existing && existing.width > 0 && existing.height > 0) continue;
-          const active = backgroundManifest?.locations[locId]?.active;
-          if (!active) continue;
-          loadJobs.push(
-            repo
-              .readBytes(dir, active.file)
-              .then((bytes) => loadHtmlImageFromBytes(bytes, active.mime))
-              .then((handle) => {
-                tempRevokers.push(handle.revoke);
-                resolvedBgAssets[locId] = handle.asset;
-              })
-              .catch(() => undefined),
-          );
-        }
-
-        const neededProjCharIds = new Set<string>();
-        for (const ac of analysis.characters) {
-          if (ac.imageCharacterId) neededProjCharIds.add(ac.imageCharacterId);
-        }
-        for (const ch of data.characters) {
-          if (!neededProjCharIds.has(ch.id)) continue;
-          const existing = resolvedCharAssets[ch.id];
-          if (existing && existing.width > 0 && existing.height > 0) continue;
-          loadJobs.push(
-            repo
-              .readBytes(dir, ch.image.file)
-              .then((bytes) => loadHtmlImageFromBytes(bytes, ch.image.mime))
-              .then((handle) => {
-                tempRevokers.push(handle.revoke);
-                resolvedCharAssets[ch.id] = handle.asset;
-                resolvedCharHasAlpha[ch.id] = handle.asset.hasAlpha;
-              })
-              .catch(() => undefined),
-          );
-        }
-        if (loadJobs.length > 0) {
-          await Promise.all(loadJobs);
-        }
-      }
-
       const res = await exportProjectVideo({
         dir,
         project: data,
@@ -554,9 +574,9 @@ export function VideoTab(props: {
         subtitlePosition,
         fs: platform.fs,
         transport: platform.videoExport,
-        bgAssets: resolvedBgAssets,
-        charAssets: resolvedCharAssets,
-        charHasAlpha: resolvedCharHasAlpha,
+        bgAssets: resolved.bgAssets,
+        charAssets: resolved.charAssets,
+        charHasAlpha: resolved.charHasAlpha,
         missingBackgroundLabel: t("videoMissingBgCanvas"),
         signal: ctrl.signal,
         onProgress: (p) => setExportProgress(p),
@@ -579,7 +599,7 @@ export function VideoTab(props: {
         setExportMsg({ ok: false, text: err(e) });
       }
     } finally {
-      for (const revoke of tempRevokers) revoke();
+      resolved.revokeAll();
       setExporting(false);
       exportAbortRef.current = null;
     }
@@ -593,7 +613,45 @@ export function VideoTab(props: {
 
   return (
     <div data-testid="video-tab">
-      {/* Top project video summary */}
+      {/* V4 Content Video Mode Switcher: Full Video | Shorts Trailer (45s) | Shorts Factory */}
+      <div className="row between wrap" style={{ marginBottom: 12 }} data-testid="video-mode-bar">
+        <Segmented
+          label={t("tabVideo")}
+          value={videoSubMode}
+          onChange={setVideoSubMode}
+          options={[
+            { value: "full", label: t("videoModeFull") },
+            { value: "trailer", label: t("videoModeTrailer") },
+            { value: "factory", label: t("videoModeFactory") },
+          ]}
+        />
+      </div>
+
+      {videoSubMode !== "full" ? (
+        <ShortsPanel
+          mode={videoSubMode}
+          onSwitchToTrailer={() => setVideoSubMode("trailer")}
+          dir={dir}
+          data={data}
+          analysis={analysis}
+          bible={bible}
+          chapterManifest={chapterManifest}
+          audioManifest={audioManifest}
+          backgroundManifest={backgroundManifest}
+          audioFileExists={audioFileExists}
+          lineAudioStatuses={lineAudioStatuses}
+          backgroundFileExists={backgroundFileExists}
+          bgAssets={bgAssets}
+          charAssets={charAssets}
+          charHasAlpha={charHasAlpha}
+          ffmpegStatus={ffmpegStatus}
+          onRecheckFfmpeg={checkFfmpeg}
+          ensureExportAssets={ensureExportAssets}
+          onNavigateTab={onNavigateTab}
+        />
+      ) : (
+        <>
+          {/* Top project video summary */}
       <div className="card panel">
         <div className="row between wrap" style={{ marginBottom: 8 }}>
           <div>
@@ -900,6 +958,8 @@ export function VideoTab(props: {
           </div>
         )}
       </div>
+        </>
+      )}
     </div>
   );
 }

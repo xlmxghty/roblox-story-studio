@@ -2,18 +2,26 @@ import { useEffect, useRef, useState } from "react";
 import { AnalysisCancelled, DEFAULT_GEMINI_MODEL } from "../core/analysis/gemini";
 import { buildScenes } from "../core/analysis/scenes";
 import type { Analysis } from "../core/analysis/types";
+import {
+  CHAPTER_ROLE_DESCRIPTION,
+  createInitialChapterManifest,
+  generateLongStoryPlan,
+  runChapterProduction,
+} from "../core/chapters/manager";
+import type { ChapterManifest } from "../core/chapters/types";
 import { generateStoryPlan, generateStoryScript } from "../core/generator/engine";
-import { computePacingBudget } from "../core/generator/pacing";
+import { computeLongStoryBudget, computePacingBudget } from "../core/generator/pacing";
 import type {
   BibleCharacter,
   BibleLocation,
+  ChapterPlanItem,
   ScenePlanItem,
   StoryBible,
   StoryBibleState,
   StoryGenerationParams,
   StoryGenre,
 } from "../core/generator/types";
-import type { Lang, VideoFormat } from "../core/types";
+import type { ContentMode, Lang, ProjectSummary, VideoFormat } from "../core/types";
 import { useApp } from "./context";
 import { Segmented } from "./Segmented";
 
@@ -21,7 +29,29 @@ type Step = "setup" | "review" | "generating";
 
 const DURATION_PRESETS_MIN = [1, 3, 6, 10] as const;
 
-const GENRES: { value: StoryGenre; labelKey: "genGenreDrama" | "genGenreHorror" | "genGenreComedy" | "genGenreRomance" | "genGenreMystery" | "genGenreAdventure" | "genGenreFantasy" | "genGenreCustom" }[] = [
+const CONTENT_MODES: {
+  mode: ContentMode;
+  labelKey: "modeStandard" | "modeShortsTrailer" | "modeLong20" | "modeLong40";
+  hintKey: "modeStandardHint" | "modeShortsTrailerHint" | "modeLong20Hint" | "modeLong40Hint";
+}[] = [
+  { mode: "standard", labelKey: "modeStandard", hintKey: "modeStandardHint" },
+  { mode: "shorts_trailer", labelKey: "modeShortsTrailer", hintKey: "modeShortsTrailerHint" },
+  { mode: "long_20m", labelKey: "modeLong20", hintKey: "modeLong20Hint" },
+  { mode: "long_40m", labelKey: "modeLong40", hintKey: "modeLong40Hint" },
+];
+
+const GENRES: {
+  value: StoryGenre;
+  labelKey:
+    | "genGenreDrama"
+    | "genGenreHorror"
+    | "genGenreComedy"
+    | "genGenreRomance"
+    | "genGenreMystery"
+    | "genGenreAdventure"
+    | "genGenreFantasy"
+    | "genGenreCustom";
+}[] = [
   { value: "drama", labelKey: "genGenreDrama" },
   { value: "horror", labelKey: "genGenreHorror" },
   { value: "comedy", labelKey: "genGenreComedy" },
@@ -36,10 +66,13 @@ export function GenerateStoryScreen(props: {
   onCancel: () => void;
   onOpenSettings: () => void;
   onCreated: (dir: string) => void;
+  onOpenShortsTrailer?: (dir: string) => void;
 }) {
   const { repo, platform, t, err, uiLang } = useApp();
   const [step, setStep] = useState<Step>("setup");
   const [hasKey, setHasKey] = useState<boolean | null>(null);
+  const [contentMode, setContentMode] = useState<ContentMode>("standard");
+  const [existingProjects, setExistingProjects] = useState<ProjectSummary[]>([]);
 
   // Step 1: parameters
   const [idea, setIdea] = useState("");
@@ -56,10 +89,11 @@ export function GenerateStoryScreen(props: {
   const [bible, setBible] = useState<StoryBible | null>(null);
   const [planning, setPlanning] = useState(false);
 
-  // Step 3: script generation state
+  // Step 3: script / chapter generation state
   const [projectDir, setProjectDir] = useState<string | null>(null);
   const [latestAnalysis, setLatestAnalysis] = useState<Analysis | null>(null);
   const [latestState, setLatestState] = useState<StoryBibleState | null>(null);
+  const [latestChapters, setLatestChapters] = useState<ChapterManifest | null>(null);
   const [running, setRunning] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -71,15 +105,36 @@ export function GenerateStoryScreen(props: {
       .has("gemini_api_key")
       .then((v) => alive && setHasKey(v))
       .catch(() => alive && setHasKey(false));
+    repo
+      .list()
+      .then((items) => alive && setExistingProjects(items.filter((p) => p.status === "analyzed")))
+      .catch(() => undefined);
     return () => {
       alive = false;
       abortRef.current?.abort();
     };
-  }, [platform]);
+  }, [platform, repo]);
 
+  const isLongMode = contentMode === "long_20m" || contentMode === "long_40m";
   const model = platform.settings.get("geminiModel")?.trim() || DEFAULT_GEMINI_MODEL;
-  const targetDurationSec = Math.max(30, Math.round(durationMin * 60));
+  const targetDurationSec =
+    contentMode === "long_40m"
+      ? 2400
+      : contentMode === "long_20m"
+        ? 1200
+        : Math.max(30, Math.round(durationMin * 60));
   const budget = computePacingBudget(targetDurationSec, language);
+  const longBudget = isLongMode ? computeLongStoryBudget(contentMode, language) : null;
+
+  function selectContentMode(next: ContentMode) {
+    setContentMode(next);
+    setErrorMsg(null);
+    if (next === "long_20m" || next === "long_40m") {
+      // Long stories default to 16:9 as primary YouTube format while keeping 9:16 selectable
+      setFormat("16:9");
+      if (characterCount < 3) setCharacterCount(4);
+    }
+  }
 
   function buildParams(): StoryGenerationParams {
     return {
@@ -92,6 +147,7 @@ export function GenerateStoryScreen(props: {
       characterCount: Math.max(1, Math.min(12, Math.round(characterCount))),
       includeNarrator,
       notes: notes.trim() || undefined,
+      ...(isLongMode ? { contentMode } : {}),
     };
   }
 
@@ -112,12 +168,21 @@ export function GenerateStoryScreen(props: {
     abortRef.current = ctrl;
     setPlanning(true);
     try {
-      const plan = await generateStoryPlan({
-        params: buildParams(),
-        transport: platform.gemini,
-        model,
-        signal: ctrl.signal,
-      });
+      const params = buildParams();
+      const plan = isLongMode
+        ? await generateLongStoryPlan({
+            params,
+            mode: contentMode,
+            transport: platform.gemini,
+            model,
+            signal: ctrl.signal,
+          })
+        : await generateStoryPlan({
+            params,
+            transport: platform.gemini,
+            model,
+            signal: ctrl.signal,
+          });
       setBible(plan);
       setStep("review");
     } catch (e) {
@@ -145,6 +210,79 @@ export function GenerateStoryScreen(props: {
     abortRef.current = ctrl;
 
     try {
+      if (bible.contentMode === "long_20m" || bible.contentMode === "long_40m") {
+        let dir = projectDir;
+        let chapMf = latestChapters;
+        if (!dir || !chapMf) {
+          const created = await repo.create({
+            name: bible.title.trim() || t("genTitle"),
+            language: bible.params.language,
+            format: bible.params.format,
+            contentMode: bible.contentMode,
+            scriptText: "",
+            scriptSource: "generated",
+            characters: [],
+          });
+          dir = created.dir;
+          setProjectDir(dir);
+          chapMf = createInitialChapterManifest(bible);
+          const initialState: StoryBibleState = {
+            version: 1,
+            bible,
+            model,
+            status: "in_progress",
+            completedScenes: [],
+            rollingSummary: [],
+            updatedAt: new Date().toISOString(),
+          };
+          await repo.saveStoryBible(dir, initialState);
+          await repo.saveChapterManifest(dir, chapMf);
+          setLatestState(initialState);
+          setLatestChapters(chapMf);
+        }
+
+        const targetDir = dir;
+        const result = await runChapterProduction({
+          bible,
+          chapterManifest: chapMf,
+          existingAnalysis: resume ? latestAnalysis : null,
+          existingBibleState: resume ? latestState : null,
+          transport: platform.gemini,
+          model,
+          signal: ctrl.signal,
+          onChapterComplete: async (snap) => {
+            await repo.saveLongStorySnapshot(
+              targetDir,
+              snap.scriptText,
+              snap.analysis,
+              snap.bibleState,
+              snap.chapterManifest,
+            );
+            setLatestAnalysis(snap.analysis);
+            setLatestState(snap.bibleState);
+            setLatestChapters(snap.chapterManifest);
+          },
+          onInterrupted: async (snap) => {
+            await repo.saveLongStorySnapshot(
+              targetDir,
+              snap.scriptText,
+              snap.analysis,
+              snap.bibleState,
+              snap.chapterManifest,
+            );
+            setLatestAnalysis(snap.analysis);
+            setLatestState(snap.bibleState);
+            setLatestChapters(snap.chapterManifest);
+          },
+        });
+
+        setLatestAnalysis(result.analysis);
+        setLatestState(result.bibleState);
+        setLatestChapters(result.chapterManifest);
+        props.onCreated(targetDir);
+        return;
+      }
+
       let dir = projectDir;
       if (!dir) {
         const created = await repo.create({
@@ -219,6 +357,14 @@ export function GenerateStoryScreen(props: {
     });
   }
 
+  function updateChapter(idx: number, patch: Partial<ChapterPlanItem>) {
+    setBible((b) =>
+      b && b.chapters
+        ? { ...b, chapters: b.chapters.map((ch, i) => (i === idx ? { ...ch, ...patch } : ch)) }
+        : b,
+    );
+  }
+
   function updateScene(idx: number, patch: Partial<ScenePlanItem>) {
     setBible((b) =>
       b ? { ...b, scenes: b.scenes.map((s, i) => (i === idx ? { ...s, ...patch } : s)) } : b,
@@ -250,21 +396,37 @@ export function GenerateStoryScreen(props: {
     });
   }
 
+  const isLongBible = bible?.contentMode === "long_20m" || bible?.contentMode === "long_40m";
+  const totalChapters = latestChapters?.chapters.length ?? bible?.chapters?.length ?? 0;
+  const doneChapters = latestChapters?.chapters.filter((c) => c.status === "completed").length ?? 0;
+
   const totalScenes = bible?.scenes.length ?? 0;
   const doneScenes = latestState?.completedScenes.length ?? 0;
-  const pct = totalScenes > 0 ? Math.min(100, Math.round((doneScenes / totalScenes) * 100)) : 0;
+  const pct = isLongBible
+    ? totalChapters > 0
+      ? Math.min(100, Math.round((doneChapters / totalChapters) * 100))
+      : 0
+    : totalScenes > 0
+      ? Math.min(100, Math.round((doneScenes / totalScenes) * 100))
+      : 0;
   const createdScenes = latestAnalysis ? buildScenes(latestAnalysis) : [];
 
   return (
     <section className="form">
       <header className="screen-head">
         <h1>{t("genTitle")}</h1>
-        <button className="btn" onClick={() => { abortRef.current?.abort(); props.onCancel(); }}>
+        <button
+          className="btn"
+          onClick={() => {
+            abortRef.current?.abort();
+            props.onCancel();
+          }}
+        >
           {t("cancel")}
         </button>
       </header>
 
-      {hasKey === false && (
+      {hasKey === false && contentMode !== "shorts_trailer" && (
         <div className="notice resume-banner" role="alert">
           <span>{t("genNoKeyNotice")}</span>
           <button className="btn primary" onClick={props.onOpenSettings}>
@@ -281,137 +443,219 @@ export function GenerateStoryScreen(props: {
 
       {step === "setup" && (
         <div>
-          <label className="field">
-            <span>{t("genIdeaLabel")} *</span>
-            <textarea
-              rows={4}
-              value={idea}
-              onChange={(e) => setIdea(e.target.value)}
-              placeholder={t("genIdeaPlaceholder")}
-              aria-label={t("genIdeaLabel")}
-            />
-          </label>
-
-          <div className="two-col">
-            <label className="field">
-              <span>{t("genGenreLabel")}</span>
-              <select
-                value={genre}
-                aria-label={t("genGenreLabel")}
-                onChange={(e) => setGenre(e.target.value as StoryGenre)}
-              >
-                {GENRES.map((g) => (
-                  <option key={g.value} value={g.value}>
-                    {t(g.labelKey)}
-                  </option>
-                ))}
-              </select>
-              <input
-                value={customGenre}
-                onChange={(e) => setCustomGenre(e.target.value)}
-                placeholder={t("genCustomGenrePlaceholder")}
-              />
-            </label>
-
-            <div className="field">
-              <span>{t("fieldLanguage")}</span>
-              <Segmented
-                label={t("fieldLanguage")}
-                value={language}
-                onChange={setLanguage}
-                options={[
-                  { value: "ru", label: t("langRu") },
-                  { value: "en", label: t("langEn") },
-                ]}
-              />
-            </div>
-          </div>
-
-          <div className="two-col">
-            <div className="field">
-              <span>{t("genDurationLabel")}</span>
-              <div className="row wrap">
-                {DURATION_PRESETS_MIN.map((m) => (
+          {/* V4 Content Format Selector */}
+          <div className="field" data-testid="content-mode-selector">
+            <span>{t("contentModeLabel")}</span>
+            <div className="two-col" style={{ gap: 8 }}>
+              {CONTENT_MODES.map((m) => {
+                const active = contentMode === m.mode;
+                return (
                   <button
-                    key={m}
+                    key={m.mode}
                     type="button"
-                    className={durationMin === m ? "btn primary" : "btn"}
-                    onClick={() => setDurationMin(m)}
+                    data-testid={`mode-${m.mode}`}
+                    aria-pressed={active}
+                    className={active ? "card panel btn primary" : "card panel btn"}
+                    style={{ textAlign: "left", padding: "10px 12px" }}
+                    onClick={() => selectContentMode(m.mode)}
                   >
-                    {t("genDurationMin", { n: m })}
+                    <div>
+                      <strong>{t(m.labelKey)}</strong>
+                    </div>
+                    <small style={{ opacity: 0.85, display: "block", marginTop: 2 }}>{t(m.hintKey)}</small>
                   </button>
-                ))}
-              </div>
-              <small className="muted">
-                {t("genDurationEstimate", { scenes: budget.recommendedScenes, lines: budget.targetLines })}
-              </small>
-            </div>
-
-            <div className="field">
-              <span>{t("fieldFormat")}</span>
-              <Segmented
-                label={t("fieldFormat")}
-                value={format}
-                onChange={setFormat}
-                options={[
-                  { value: "16:9", label: "16:9" },
-                  { value: "9:16", label: "9:16" },
-                ]}
-              />
+                );
+              })}
             </div>
           </div>
 
-          <div className="two-col">
-            <label className="field">
-              <span>{t("genCharCountLabel")}</span>
-              <input
-                type="number"
-                min={1}
-                max={12}
-                value={characterCount}
-                aria-label={t("genCharCountLabel")}
-                onChange={(e) => setCharacterCount(Math.max(1, Math.min(12, Number(e.target.value) || 1)))}
-              />
-            </label>
-
-            <div className="field">
-              <span>&nbsp;</span>
-              <label className="inline">
-                <input
-                  type="checkbox"
-                  checked={includeNarrator}
-                  onChange={(e) => setIncludeNarrator(e.target.checked)}
+          {contentMode === "shorts_trailer" ? (
+            <div className="card panel" data-testid="shorts-setup-panel" style={{ marginTop: 12 }}>
+              <h2 style={{ marginTop: 0 }}>{t("shortsSetupTitle")}</h2>
+              <p className="muted small">{t("shortsSetupDesc")}</p>
+              {existingProjects.length === 0 ? (
+                <div>
+                  <p className="muted">{t("shortsSetupNoProjects")}</p>
+                  <button type="button" className="btn primary" onClick={() => selectContentMode("standard")}>
+                    {t("shortsSetupCreateStoryBtn")}
+                  </button>
+                </div>
+              ) : (
+                <div>
+                  {existingProjects.map((proj) => (
+                    <div className="row between wrap bible-card" key={proj.dir} style={{ marginBottom: 8 }}>
+                      <div className="row wrap">
+                        <strong>{proj.name}</strong>
+                        <span className="badge">{proj.language.toUpperCase()}</span>
+                        <span className="badge muted">{proj.format}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn primary"
+                        onClick={() =>
+                          props.onOpenShortsTrailer
+                            ? props.onOpenShortsTrailer(proj.dir)
+                            : props.onCreated(proj.dir)
+                        }
+                      >
+                        {t("shortsSetupOpenBtn")}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              <label className="field">
+                <span>{t("genIdeaLabel")} *</span>
+                <textarea
+                  rows={4}
+                  value={idea}
+                  onChange={(e) => setIdea(e.target.value)}
+                  placeholder={t("genIdeaPlaceholder")}
+                  aria-label={t("genIdeaLabel")}
                 />
-                {t("genNarratorLabel")}
               </label>
-            </div>
-          </div>
 
-          <label className="field">
-            <span>{t("genNotesLabel")}</span>
-            <textarea
-              rows={2}
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              placeholder={t("genNotesPlaceholder")}
-              aria-label={t("genNotesLabel")}
-            />
-          </label>
+              <div className="two-col">
+                <label className="field">
+                  <span>{t("genGenreLabel")}</span>
+                  <select
+                    value={genre}
+                    aria-label={t("genGenreLabel")}
+                    onChange={(e) => setGenre(e.target.value as StoryGenre)}
+                  >
+                    {GENRES.map((g) => (
+                      <option key={g.value} value={g.value}>
+                        {t(g.labelKey)}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    value={customGenre}
+                    onChange={(e) => setCustomGenre(e.target.value)}
+                    placeholder={t("genCustomGenrePlaceholder")}
+                  />
+                </label>
 
-          <div className="row end">
-            {planning && (
-              <button className="btn" onClick={() => abortRef.current?.abort()}>
-                {t("genStop")}
-              </button>
-            )}
-            <button
-              className="btn primary"
-              disabled={planning || hasKey === false}
-              onClick={() => void createPlan()}
-            >
-              {planning ? t("genCreatingPlan") : t("genCreatePlan")}
-            </button>
-          </div>
+                <div className="field">
+                  <span>{t("fieldLanguage")}</span>
+                  <Segmented
+                    label={t("fieldLanguage")}
+                    value={language}
+                    onChange={setLanguage}
+                    options={[
+                      { value: "ru", label: t("langRu") },
+                      { value: "en", label: t("langEn") },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              <div className="two-col">
+                {!isLongMode ? (
+                  <div className="field">
+                    <span>{t("genDurationLabel")}</span>
+                    <div className="row wrap">
+                      {DURATION_PRESETS_MIN.map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          className={durationMin === m ? "btn primary" : "btn"}
+                          onClick={() => setDurationMin(m)}
+                        >
+                          {t("genDurationMin", { n: m })}
+                        </button>
+                      ))}
+                    </div>
+                    <small className="muted">
+                      {t("genDurationEstimate", { scenes: budget.recommendedScenes, lines: budget.targetLines })}
+                    </small>
+                  </div>
+                ) : (
+                  <div className="field">
+                    <span>{t("genDurationLabel")}</span>
+                    <div className="row wrap">
+                      <span className="badge">
+                        {contentMode === "long_40m" ? t("badgeModeLong40") : t("badgeModeLong20")}
+                      </span>
+                      {longBudget && (
+                        <small className="muted">
+                          ~{longBudget.targetWordRange[0]}–{longBudget.targetWordRange[1]} words · {longBudget.totalScenes} scenes
+                        </small>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="field">
+                  <span>{t("fieldFormat")}</span>
+                  <Segmented
+                    label={t("fieldFormat")}
+                    value={format}
+                    onChange={setFormat}
+                    options={[
+                      { value: "16:9", label: "16:9" },
+                      { value: "9:16", label: "9:16" },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              <div className="two-col">
+                <label className="field">
+                  <span>{t("genCharCountLabel")}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={12}
+                    value={characterCount}
+                    aria-label={t("genCharCountLabel")}
+                    onChange={(e) => setCharacterCount(Math.max(1, Math.min(12, Number(e.target.value) || 1)))}
+                  />
+                </label>
+
+                <div className="field">
+                  <span>&nbsp;</span>
+                  <label className="inline">
+                    <input
+                      type="checkbox"
+                      checked={includeNarrator}
+                      onChange={(e) => setIncludeNarrator(e.target.checked)}
+                    />
+                    {t("genNarratorLabel")}
+                  </label>
+                </div>
+              </div>
+
+              <label className="field">
+                <span>{t("genNotesLabel")}</span>
+                <textarea
+                  rows={2}
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  placeholder={t("genNotesPlaceholder")}
+                  aria-label={t("genNotesLabel")}
+                />
+              </label>
+
+              <div className="row end">
+                {planning && (
+                  <button className="btn" onClick={() => abortRef.current?.abort()}>
+                    {t("genStop")}
+                  </button>
+                )}
+                <button
+                  className="btn primary"
+                  disabled={planning || hasKey === false}
+                  onClick={() => void createPlan()}
+                >
+                  {planning ? t("genCreatingPlan") : t("genCreatePlan")}
+                </button>
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -439,7 +683,50 @@ export function GenerateStoryScreen(props: {
             />
           </label>
 
-          <h3 className="h2">{t("genCharactersSection")} ({bible.characters.length})</h3>
+          {isLongBible && (
+            <div className="bible-card" style={{ marginBottom: 12 }} data-testid="long-plan-overview">
+              <div className="two-col">
+                <label className="field">
+                  <span>{t("longWorldLabel")}</span>
+                  <textarea
+                    rows={2}
+                    value={bible.worldDescription ?? ""}
+                    onChange={(e) => setBible({ ...bible, worldDescription: e.target.value })}
+                  />
+                </label>
+                <label className="field">
+                  <span>{t("longConflictLabel")}</span>
+                  <textarea
+                    rows={2}
+                    value={bible.centralConflict ?? ""}
+                    onChange={(e) => setBible({ ...bible, centralConflict: e.target.value })}
+                  />
+                </label>
+              </div>
+              <div className="two-col">
+                <label className="field">
+                  <span>{t("longClimaxLabel")}</span>
+                  <textarea
+                    rows={2}
+                    value={bible.climaxSummary ?? ""}
+                    onChange={(e) => setBible({ ...bible, climaxSummary: e.target.value })}
+                  />
+                </label>
+                <label className="field">
+                  <span>{t("longResolutionLabel")}</span>
+                  <textarea
+                    rows={2}
+                    value={bible.resolutionSummary ?? ""}
+                    onChange={(e) => setBible({ ...bible, resolutionSummary: e.target.value })}
+                  />
+                </label>
+              </div>
+            </div>
+          )}
+
+          <h3 className="h2">
+            {t("genCharactersSection")} ({bible.characters.length})
+          </h3>
           {bible.characters.map((c, i) => (
             <div className="bible-card" key={i}>
               <div className="two-col">
@@ -472,6 +759,20 @@ export function GenerateStoryScreen(props: {
                   onChange={(e) => updateCharacter(i, { speechStyle: e.target.value })}
                 />
               </div>
+              {isLongBible && (
+                <div className="two-col" style={{ marginTop: 6 }}>
+                  <input
+                    value={c.motivation ?? ""}
+                    placeholder={t("longCharMotivation")}
+                    onChange={(e) => updateCharacter(i, { motivation: e.target.value })}
+                  />
+                  <input
+                    value={c.secrets ?? ""}
+                    placeholder={t("longCharSecrets")}
+                    onChange={(e) => updateCharacter(i, { secrets: e.target.value })}
+                  />
+                </div>
+              )}
             </div>
           ))}
           <button
@@ -489,7 +790,9 @@ export function GenerateStoryScreen(props: {
             + {t("addCharacter")}
           </button>
 
-          <h3 className="h2">{t("genLocationsSection")} ({bible.locations.length})</h3>
+          <h3 className="h2">
+            {t("genLocationsSection")} ({bible.locations.length})
+          </h3>
           {bible.locations.map((l, i) => (
             <div className="trow loc" key={i} style={{ marginBottom: 8 }}>
               <input
@@ -521,73 +824,110 @@ export function GenerateStoryScreen(props: {
             + {t("addLocation")}
           </button>
 
-          <h3 className="h2">{t("genScenesSection")} ({bible.scenes.length})</h3>
-          {bible.scenes.map((s, i) => {
-            const approxLines = Math.max(3, Math.round(s.targetDurationSec / 4.2));
-            return (
-              <div className="bible-card" key={i}>
-                <div className="row wrap">
-                  <strong>#{s.index}</strong>
+          {isLongBible && bible.chapters && bible.chapters.length > 0 ? (
+            <>
+              <h3 className="h2">{t("longChaptersOutline", { n: bible.chapters.length })}</h3>
+              {bible.chapters.map((ch, idx) => (
+                <div className="bible-card" key={ch.index} data-testid={`plan-chapter-${ch.index}`}>
+                  <div className="row between wrap">
+                    <strong>#{ch.index}</strong>
+                    <span className="badge muted">
+                      {CHAPTER_ROLE_DESCRIPTION[ch.role][bible.params.language]}
+                    </span>
+                  </div>
                   <input
-                    style={{ flex: 1 }}
-                    value={s.title}
-                    aria-label={`${t("genSceneTitle")} ${s.index}`}
-                    placeholder={t("genSceneTitle")}
-                    onChange={(e) => updateScene(i, { title: e.target.value })}
+                    style={{ marginTop: 6 }}
+                    value={ch.title}
+                    onChange={(e) => updateChapter(idx, { title: e.target.value })}
                   />
-                  <select
-                    value={s.location}
-                    onChange={(e) => updateScene(i, { location: e.target.value })}
-                  >
-                    {bible.locations.map((l) => (
-                      <option key={l.name} value={l.name}>
-                        {l.name}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    value={s.transition}
-                    onChange={(e) => updateScene(i, { transition: e.target.value as "cut" | "fade" })}
-                  >
-                    <option value="cut">{t("transCut")}</option>
-                    <option value="fade">{t("transFade")}</option>
-                  </select>
+                  <textarea
+                    rows={2}
+                    value={ch.summary}
+                    onChange={(e) => updateChapter(idx, { summary: e.target.value })}
+                  />
                   <input
-                    type="number"
-                    min={10}
-                    max={240}
-                    style={{ width: 76 }}
-                    value={s.targetDurationSec}
-                    aria-label={t("genSceneDurationSec")}
-                    onChange={(e) => updateScene(i, { targetDurationSec: Math.max(10, Number(e.target.value) || 30) })}
+                    value={ch.newPlotProgress}
+                    placeholder={t("longChapterNewProgress")}
+                    onChange={(e) => updateChapter(idx, { newPlotProgress: e.target.value })}
                   />
-                  <small className="muted">{t("genSceneApproxLines", { n: approxLines })}</small>
-                  <button className="btn" disabled={bible.scenes.length <= 1} onClick={() => removeScene(i)}>
-                    {t("remove")}
-                  </button>
                 </div>
-                <textarea
-                  rows={2}
-                  value={s.summary}
-                  placeholder={t("genSceneGoal")}
-                  onChange={(e) => updateScene(i, { summary: e.target.value })}
-                />
-                <small className="muted">
-                  {t("genSceneParticipants")}: {s.participants.join(", ")}
-                </small>
-              </div>
-            );
-          })}
-          <button className="btn" onClick={addScene}>
-            + {t("genAddScene")}
-          </button>
+              ))}
+            </>
+          ) : (
+            <>
+              <h3 className="h2">
+                {t("genScenesSection")} ({bible.scenes.length})
+              </h3>
+              {bible.scenes.map((s, i) => {
+                const approxLines = Math.max(3, Math.round(s.targetDurationSec / 4.2));
+                return (
+                  <div className="bible-card" key={i}>
+                    <div className="row wrap">
+                      <strong>#{s.index}</strong>
+                      <input
+                        style={{ flex: 1 }}
+                        value={s.title}
+                        aria-label={`${t("genSceneTitle")} ${s.index}`}
+                        placeholder={t("genSceneTitle")}
+                        onChange={(e) => updateScene(i, { title: e.target.value })}
+                      />
+                      <select
+                        value={s.location}
+                        onChange={(e) => updateScene(i, { location: e.target.value })}
+                      >
+                        {bible.locations.map((l) => (
+                          <option key={l.name} value={l.name}>
+                            {l.name}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={s.transition}
+                        onChange={(e) => updateScene(i, { transition: e.target.value as "cut" | "fade" })}
+                      >
+                        <option value="cut">{t("transCut")}</option>
+                        <option value="fade">{t("transFade")}</option>
+                      </select>
+                      <input
+                        type="number"
+                        min={10}
+                        max={240}
+                        style={{ width: 76 }}
+                        value={s.targetDurationSec}
+                        aria-label={t("genSceneDurationSec")}
+                        onChange={(e) =>
+                          updateScene(i, { targetDurationSec: Math.max(10, Number(e.target.value) || 30) })
+                        }
+                      />
+                      <small className="muted">{t("genSceneApproxLines", { n: approxLines })}</small>
+                      <button className="btn" disabled={bible.scenes.length <= 1} onClick={() => removeScene(i)}>
+                        {t("remove")}
+                      </button>
+                    </div>
+                    <textarea
+                      rows={2}
+                      value={s.summary}
+                      placeholder={t("genSceneGoal")}
+                      onChange={(e) => updateScene(i, { summary: e.target.value })}
+                    />
+                    <small className="muted">
+                      {t("genSceneParticipants")}: {s.participants.join(", ")}
+                    </small>
+                  </div>
+                );
+              })}
+              <button className="btn" onClick={addScene}>
+                + {t("genAddScene")}
+              </button>
+            </>
+          )}
 
           <div className="row between" style={{ marginTop: 20 }}>
             <button className="btn" onClick={() => setStep("setup")}>
               ← {t("genBackToParams")}
             </button>
             <button className="btn primary" onClick={() => void runScriptGeneration(false)}>
-              {t("genStartScript")}
+              {isLongBible ? t("longApproveAndStartBtn") : t("genStartScript")}
             </button>
           </div>
         </div>
@@ -597,7 +937,11 @@ export function GenerateStoryScreen(props: {
         <div className="card panel">
           <h2>{t("genProgressTitle")}</h2>
           <p role="status">
-            <strong>{t("genProgressCount", { done: doneScenes, total: totalScenes })}</strong>
+            <strong>
+              {isLongBible
+                ? t("longProgressChapters", { done: doneChapters, total: totalChapters })
+                : t("genProgressCount", { done: doneScenes, total: totalScenes })}
+            </strong>
             {" · "}
             {running
               ? t("genStatusRunning")
@@ -617,7 +961,7 @@ export function GenerateStoryScreen(props: {
                 {t("genStop")}
               </button>
             )}
-            {!running && doneScenes < totalScenes && (
+            {!running && (isLongBible ? doneChapters < totalChapters : doneScenes < totalScenes) && (
               <button className="btn primary" onClick={() => void runScriptGeneration(true)}>
                 {t("genContinue")}
               </button>

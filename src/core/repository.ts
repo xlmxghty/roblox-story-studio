@@ -6,12 +6,15 @@ import type { Analysis } from "./analysis/types";
 import type { AudioManifest } from "./audio/types";
 import type { AudioQueueState } from "./audio/queue";
 import type { BackgroundManifest } from "./backgrounds/types";
+import type { ChapterManifest } from "./chapters/types";
 import type { StoryBibleState } from "./generator/types";
+import type { ShortsManifest } from "./shorts/types";
 import {
   AppError,
   SCHEMA_VERSION,
   type Character,
   type CharacterImage,
+  type ContentMode,
   type Lang,
   type LoadedProject,
   type PickedFile,
@@ -25,11 +28,14 @@ const PROJECT_FILE = "project.json";
 const STORY_FILE = "script/story.txt";
 const ANALYSIS_FILE = "script/analysis.json";
 const BIBLE_FILE = "script/story-bible.json";
+const CHAPTERS_MANIFEST_FILE = "script/chapters-manifest.json";
 const AUDIO_MANIFEST_FILE = "audio/manifest.json";
 const AUDIO_QUEUE_FILE = "audio/queue.json";
 const AUDIO_LINES_DIR = "audio/lines";
 const BACKGROUNDS_DIR = "backgrounds";
 const BACKGROUNDS_MANIFEST_FILE = "backgrounds/manifest.json";
+const SHORTS_DIR = "shorts";
+const SHORTS_MANIFEST_FILE = "shorts/manifest.json";
 const SUBTITLES_DIR = "subtitles";
 /** Folders created for every project. Later stages fill them; creating them now fixes the layout. */
 const SUBDIRS = [
@@ -48,6 +54,7 @@ export interface NewProjectInput {
   name: string;
   language: Lang;
   format: VideoFormat;
+  contentMode?: ContentMode;
   scriptText: string;
   scriptSource: ScriptSource;
   /** The imported .txt/.docx, copied into the project untouched. */
@@ -133,6 +140,25 @@ function isBackgroundManifest(x: unknown): x is BackgroundManifest {
   return o.version === 1 && typeof o.locations === "object" && o.locations !== null && typeof o.updatedAt === "string";
 }
 
+function isChapterManifest(x: unknown): x is ChapterManifest {
+  if (typeof x !== "object" || x === null) return false;
+  const o = x as Record<string, unknown>;
+  return (
+    o.version === 1 &&
+    (o.mode === "long_20m" || o.mode === "long_40m") &&
+    Array.isArray(o.chapters) &&
+    typeof o.worldMemory === "object" &&
+    o.worldMemory !== null &&
+    typeof o.updatedAt === "string"
+  );
+}
+
+function isShortsManifest(x: unknown): x is ShortsManifest {
+  if (typeof x !== "object" || x === null) return false;
+  const o = x as Record<string, unknown>;
+  return o.version === 1 && Array.isArray(o.plans) && typeof o.updatedAt === "string";
+}
+
 export class ProjectRepository {
   private queues = new Map<string, Promise<unknown>>();
   private now: () => Date;
@@ -173,7 +199,7 @@ export class ProjectRepository {
       const dir = join(this.root, e.name);
       try {
         const { data, recovered } = await this.readMeta(dir);
-        out.push({
+        const summary: ProjectSummary = {
           dir,
           id: data.id,
           name: data.name,
@@ -184,7 +210,9 @@ export class ProjectRepository {
           characterCount: data.characters.length,
           thumbnail: data.characters[0]?.image.file,
           recovered,
-        });
+        };
+        if (data.contentMode !== undefined) summary.contentMode = data.contentMode;
+        out.push(summary);
       } catch {
         // Not a project folder (or unreadable): skip, never delete.
       }
@@ -342,6 +370,106 @@ export class ProjectRepository {
       };
       d.status = "analyzed";
     });
+  }
+
+  // ---------- V4 Long Story Chapters & Shorts Trailer manifests ----------
+
+  saveChapterManifest(dir: string, manifest: ChapterManifest): Promise<void> {
+    return this.enqueue(dir, async () => {
+      await this.fs.mkdirp(join(dir, "script"));
+      const abs = join(dir, CHAPTERS_MANIFEST_FILE);
+      if (await this.fs.exists(abs)) await this.fs.copy(abs, `${abs}.bak`);
+      const next: ChapterManifest = { ...manifest, updatedAt: this.iso() };
+      await writeBytesAtomic(this.fs, abs, new TextEncoder().encode(JSON.stringify(next, null, 2)));
+    });
+  }
+
+  async loadChapterManifest(dir: string): Promise<ChapterManifest | null> {
+    const abs = join(dir, CHAPTERS_MANIFEST_FILE);
+    for (const path of [abs, `${abs}.bak`]) {
+      if (!(await this.fs.exists(path))) continue;
+      try {
+        const parsed: unknown = JSON.parse(await readText(this.fs, path));
+        if (isChapterManifest(parsed)) return parsed;
+      } catch {
+        /* try the backup */
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Atomically persists a multi-chapter story checkpoint (`story.txt`, `analysis.json`,
+   * `story-bible.json`, `chapters-manifest.json`, and `project.json`) with `.bak` backups
+   * so an interruption at chapter k never loses chapters 1..(k-1) or desynchronizes hashes.
+   */
+  saveLongStorySnapshot(
+    dir: string,
+    scriptText: string,
+    analysis: Analysis,
+    bibleState: StoryBibleState,
+    chapterManifest: ChapterManifest,
+  ): Promise<ProjectData> {
+    return this.update(dir, async (d) => {
+      const ts = this.iso();
+      const sha = await sha256Hex(scriptText);
+      await writeBytesAtomic(this.fs, join(dir, STORY_FILE), new TextEncoder().encode(scriptText));
+      d.script.source = "generated";
+      d.script.textSha256 = sha;
+      d.script.charCount = [...scriptText].length;
+      d.script.updatedAt = ts;
+      d.contentMode = chapterManifest.mode;
+
+      const analysisAbs = join(dir, ANALYSIS_FILE);
+      if (await this.fs.exists(analysisAbs)) await this.fs.copy(analysisAbs, `${analysisAbs}.bak`);
+      analysis.basedOnScriptSha256 = sha;
+      analysis.updatedAt = ts;
+      await writeBytesAtomic(this.fs, analysisAbs, new TextEncoder().encode(JSON.stringify(analysis, null, 2)));
+
+      const bibleAbs = join(dir, BIBLE_FILE);
+      if (await this.fs.exists(bibleAbs)) await this.fs.copy(bibleAbs, `${bibleAbs}.bak`);
+      bibleState.updatedAt = ts;
+      await writeBytesAtomic(this.fs, bibleAbs, new TextEncoder().encode(JSON.stringify(bibleState, null, 2)));
+
+      const chapAbs = join(dir, CHAPTERS_MANIFEST_FILE);
+      if (await this.fs.exists(chapAbs)) await this.fs.copy(chapAbs, `${chapAbs}.bak`);
+      const nextChap: ChapterManifest = { ...chapterManifest, updatedAt: ts };
+      await writeBytesAtomic(this.fs, chapAbs, new TextEncoder().encode(JSON.stringify(nextChap, null, 2)));
+
+      d.analysis = {
+        file: ANALYSIS_FILE,
+        method: analysis.method,
+        basedOnScriptSha256: sha,
+        updatedAt: ts,
+        lineCount: analysis.lines.length,
+        needsReviewCount: analysis.lines.filter((l) => l.needsReview).length,
+      };
+      d.status = "analyzed";
+    });
+  }
+
+  saveShortsManifest(dir: string, manifest: ShortsManifest): Promise<void> {
+    return this.enqueue(dir, async () => {
+      await this.fs.mkdirp(join(dir, SHORTS_DIR));
+      const abs = join(dir, SHORTS_MANIFEST_FILE);
+      if (await this.fs.exists(abs)) await this.fs.copy(abs, `${abs}.bak`);
+      const next: ShortsManifest = { ...manifest, updatedAt: this.iso() };
+      await writeBytesAtomic(this.fs, abs, new TextEncoder().encode(JSON.stringify(next, null, 2)));
+    });
+  }
+
+  async loadShortsManifest(dir: string): Promise<ShortsManifest | null> {
+    const abs = join(dir, SHORTS_MANIFEST_FILE);
+    for (const path of [abs, `${abs}.bak`]) {
+      if (!(await this.fs.exists(path))) continue;
+      try {
+        const parsed: unknown = JSON.parse(await readText(this.fs, path));
+        if (isShortsManifest(parsed)) return parsed;
+      } catch {
+        /* try the backup */
+      }
+    }
+    return null;
   }
 
   // ---------- TTS audio manifest & per-line WAV storage ----------
@@ -544,6 +672,9 @@ export class ProjectRepository {
       },
       characters,
     };
+    if (input.contentMode !== undefined) {
+      data.contentMode = input.contentMode;
+    }
     await this.enqueue(dir, () => this.writeMeta(dir, data));
     return { dir, data, scriptText: text, recovered: false };
   }
@@ -585,11 +716,15 @@ export class ProjectRepository {
     });
   }
 
-  updateSettings(dir: string, patch: { name?: string; language?: Lang; format?: VideoFormat }): Promise<ProjectData> {
+  updateSettings(
+    dir: string,
+    patch: { name?: string; language?: Lang; format?: VideoFormat; contentMode?: ContentMode },
+  ): Promise<ProjectData> {
     return this.update(dir, (d) => {
       if (patch.name !== undefined && patch.name.trim().length > 0) d.name = patch.name.trim();
       if (patch.language) d.language = patch.language;
       if (patch.format) d.format = patch.format;
+      if (patch.contentMode) d.contentMode = patch.contentMode;
     });
   }
 
