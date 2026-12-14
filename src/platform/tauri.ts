@@ -1,4 +1,4 @@
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   copyFile,
   exists,
@@ -26,6 +26,15 @@ import {
 } from "../core/audio/types";
 import { basename, join, type DirEntry, type FileSystem } from "../core/fs";
 import type { PickedFile } from "../core/types";
+import {
+  VideoExportError,
+  type FfmpegStatus,
+  type VideoExportErrorCode,
+  type VideoExportPlan,
+  type VideoExportProgress,
+  type VideoExportResult,
+  type VideoExportTransport,
+} from "../core/video/types";
 import type { AppSettings, PickKind, Platform, Secrets } from "./types";
 
 export const tauriFs: FileSystem = {
@@ -227,6 +236,70 @@ const tauriPiper: PiperTransport = {
   },
 };
 
+const VIDEO_EXPORT_CODES: VideoExportErrorCode[] = [
+  "ffmpeg_missing",
+  "missing_files",
+  "invalid_timeline",
+  "ffmpeg_failed",
+  "cancelled",
+  "io",
+  "unknown",
+];
+
+function toVideoExportError(e: unknown): VideoExportError {
+  if (e instanceof VideoExportError) return e;
+  const o = (typeof e === "object" && e !== null ? e : {}) as { code?: string; message?: string };
+  const code = VIDEO_EXPORT_CODES.includes(o.code as VideoExportErrorCode)
+    ? (o.code as VideoExportErrorCode)
+    : "unknown";
+  return new VideoExportError(code, o.message ?? String(e));
+}
+
+const tauriVideoExport: VideoExportTransport = {
+  async checkFfmpeg() {
+    try {
+      return await invoke<FfmpegStatus>("video_check_ffmpeg");
+    } catch (e) {
+      return { available: false, reason: e instanceof Error ? e.message : String(e) };
+    }
+  },
+  async pathExists(path: string) {
+    try {
+      return await invoke<boolean>("video_path_exists", { path });
+    } catch {
+      return false;
+    }
+  },
+  async renderMp4(plan: VideoExportPlan, onProgress?: (p: VideoExportProgress) => void) {
+    const unlisten = onProgress
+      ? await listen<VideoExportProgress>("video-export-progress", (ev) => {
+          if (ev.payload.jobId === plan.jobId) onProgress(ev.payload);
+        })
+      : null;
+    try {
+      return await invoke<VideoExportResult>("video_export_mp4", { plan });
+    } catch (e) {
+      throw toVideoExportError(e);
+    } finally {
+      unlisten?.();
+    }
+  },
+  async cancelExport(jobId: string) {
+    try {
+      await invoke<void>("video_cancel_export", { jobId });
+    } catch {
+      /* ignore if job already finished */
+    }
+  },
+  async cleanupTempJob(projectDir: string, jobId: string) {
+    try {
+      await invoke<void>("video_cleanup_export_job", { projectDir, jobId });
+    } catch {
+      /* ignore cleanup error */
+    }
+  },
+};
+
 export async function createTauriPlatform(): Promise<Platform> {
   const projectsRoot = join(await documentDir(), "Roblox Story Studio", "Projects");
   return {
@@ -240,6 +313,14 @@ export async function createTauriPlatform(): Promise<Platform> {
       const files: PickedFile[] = [];
       for (const p of paths) files.push({ name: basename(p), bytes: await readFile(p) });
       return files;
+    },
+    async pickSaveVideoPath(defaultPath: string): Promise<string | null> {
+      const chosen = await save({
+        defaultPath,
+        filters: [{ name: "MP4 Video", extensions: ["mp4"] }],
+      });
+      if (!chosen) return null;
+      return chosen.toLowerCase().endsWith(".mp4") ? chosen : `${chosen}.mp4`;
     },
     revealInFinder: (path) => revealItemInDir(path),
     async openExternalUrl(url: string): Promise<void> {
@@ -277,5 +358,6 @@ export async function createTauriPlatform(): Promise<Platform> {
     gemini: tauriGemini,
     tts: tauriTts,
     piper: tauriPiper,
+    videoExport: tauriVideoExport,
   };
 }

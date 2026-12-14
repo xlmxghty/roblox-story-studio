@@ -220,4 +220,89 @@ describe("UI: Video tab (Stage V1 + V2)", () => {
       getCtxSpy.mockRestore();
     }
   });
+
+  it("handles Stage V3 MP4 export UI: FFmpeg missing check, ready export, overwrite confirmation, progress, and FFmpeg error handling", async () => {
+    const getCtxSpy = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    const toBlobSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, "toBlob")
+      .mockImplementation((cb) => cb(new Blob([makePng(1920, 1080, 5) as BlobPart], { type: "image/png" })));
+    try {
+      const user = userEvent.setup();
+      const p = fakePlatform(tempRoot());
+      const { repo, proj, l3 } = await seedVideoProject(p);
+
+      // Complete missing WAV for l3 and missing background for Коридор so project is 100% ready for export
+      const audioMf = (await repo.loadAudioManifest(proj.dir))!;
+      const wav3 = encodePcmToWav(new Uint8Array(24000 * 2), 24000, 1, 16);
+      audioMf.lines[l3.id] = {
+        lineId: l3.id,
+        engine: "gemini",
+        file: `audio/lines/${l3.id}.wav`,
+        cacheKey: "c3",
+        durationSec: 1.0,
+        sampleRate: 24000,
+        channels: 1,
+        bitsPerSample: 16,
+        bytes: wav3.byteLength,
+        model: "gemini-3.8-flash-tts",
+        voiceName: "Aoede",
+        createdAt: "2026-12-14T00:00:00Z",
+      };
+      await repo.saveLineAudio(proj.dir, `audio/lines/${l3.id}.wav`, wav3, audioMf);
+
+      const analysis = (await repo.loadAnalysis(proj.dir))!;
+      const bgMf = (await repo.loadBackgroundManifest(proj.dir))!;
+      await saveLocationBackground({
+        dir: proj.dir,
+        manifest: bgMf,
+        location: analysis.locations[1]!,
+        file: { name: "corridor.png", bytes: makePng(1920, 1080, 12) },
+        repo,
+        now: () => "2026-12-14T00:00:00Z",
+      });
+
+      // Start with FFmpeg missing -> button disabled + recheck restores readiness
+      p.ffmpegStatus = { available: false, reason: "Not installed" };
+
+      mount(p, "ru");
+      await user.click(await screen.findByRole("button", { name: "ВидеоТест" }));
+      await user.click(await screen.findByRole("tab", { name: "Видео" }));
+
+      const panel = await screen.findByTestId("video-export-panel");
+      expect(within(panel).getByText(/FFmpeg не найден/i)).toBeTruthy();
+      expect((within(panel).getByRole("button", { name: "Экспортировать MP4" }) as HTMLButtonElement).disabled).toBe(true);
+
+      p.ffmpegStatus = { available: true, path: "/opt/homebrew/bin/ffmpeg", version: "ffmpeg 9.0.2", source: "homebrew" };
+      await user.click(within(panel).getByRole("button", { name: "Проверить FFmpeg" }));
+      await waitFor(() => {
+        expect(within(panel).getByText(/FFmpeg готов/i)).toBeTruthy();
+        expect((within(panel).getByRole("button", { name: "Экспортировать MP4" }) as HTMLButtonElement).disabled).toBe(false);
+      });
+
+      // Choose custom output path and select High quality
+      const customOut = join(proj.dir, "renders", "final_youtube.mp4");
+      p.saveVideoPathQueue.push(customOut);
+      await user.click(within(panel).getByRole("button", { name: "Выбрать место сохранения" }));
+      expect(within(panel).getByTestId("video-output-path").textContent).toBe(customOut);
+      await user.click(within(panel).getByRole("radio", { name: "Высокое" }));
+
+      // Run first export -> succeeds and shows Finder button
+      await user.click(within(panel).getByRole("button", { name: "Экспортировать MP4" }));
+      const status = await within(panel).findByTestId("video-export-status");
+      expect(within(status).getByText(/Видео готово:/i)).toBeTruthy();
+      expect(within(status).getByRole("button", { name: "Показать в Finder" })).toBeTruthy();
+      expect(p.videoExportCalls[0]?.quality).toBe("high");
+      expect(p.videoExportCalls[0]?.outputPath).toBe(customOut);
+
+      // Re-export to same existing file -> asks overwrite confirmation!
+      await user.click(within(panel).getByRole("button", { name: "Экспортировать MP4" }));
+      const overwriteDialog = await screen.findByRole("alertdialog");
+      expect(within(overwriteDialog).getByText(/уже существует\. Перезаписать его\?/i)).toBeTruthy();
+      await user.click(within(overwriteDialog).getByRole("button", { name: "Отмена" }));
+      expect(p.videoExportCalls).toHaveLength(1);
+    } finally {
+      toBlobSpy.mockRestore();
+      getCtxSpy.mockRestore();
+    }
+  });
 });

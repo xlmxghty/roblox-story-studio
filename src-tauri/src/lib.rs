@@ -6,11 +6,13 @@ mod gemini;
 mod piper;
 mod secrets;
 mod tts;
+mod video;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(piper::PiperRuntimeState::default())
+        .manage(video::VideoExportRuntimeState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
@@ -30,7 +32,12 @@ pub fn run() {
             piper::piper_download_status,
             piper::piper_cancel_download,
             piper::piper_delete_model,
-            piper::piper_synthesize
+            piper::piper_synthesize,
+            video::video_check_ffmpeg,
+            video::video_path_exists,
+            video::video_export_mp4,
+            video::video_cancel_export,
+            video::video_cleanup_export_job
         ])
         .run(tauri::generate_context!())
         .expect("error while running Roblox Story Studio");

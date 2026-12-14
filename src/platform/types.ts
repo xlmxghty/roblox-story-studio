@@ -2,6 +2,7 @@ import type { FileSystem } from "../core/fs";
 import type { GeminiTransport } from "../core/analysis/gemini";
 import type { PiperTransport, TtsTransport } from "../core/audio/types";
 import type { PickedFile } from "../core/types";
+import type { VideoExportTransport } from "../core/video/types";
 
 export type PickKind = "script" | "images";
 export type SecretName = "gemini_api_key" | `gemini_api_key_${string}`;
@@ -27,6 +28,8 @@ export interface Platform {
   projectsRoot: string;
   /** Open a native file dialog and return the files' contents. Empty array = cancelled. */
   pickFiles(kind: PickKind, multiple: boolean): Promise<PickedFile[]>;
+  /** Open a native save-file dialog for MP4 export. Returns chosen absolute path or null if cancelled. */
+  pickSaveVideoPath?(defaultPath: string): Promise<string | null>;
   revealInFinder(path: string): Promise<void>;
   /** Open an allowed external HTTPS URL (e.g. Google AI Studio) in the user's default system browser. */
   openExternalUrl?(url: string): Promise<void>;
@@ -39,6 +42,8 @@ export interface Platform {
   tts: TtsTransport;
   /** Optional local Piper transport (wired to Rust backend in Stage P2). */
   piper?: PiperTransport;
+  /** Optional local FFmpeg MP4 export transport (wired to Rust backend in Stage V3). */
+  videoExport?: VideoExportTransport;
   /** Optional custom sleep function (used in tests to avoid real-time waits). */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }

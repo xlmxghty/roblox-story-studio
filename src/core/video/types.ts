@@ -106,3 +106,97 @@ export interface VideoTimeline {
   /** True when zero blocker issues exist (warnings still allow preview & future render). */
   readyForExport: boolean;
 }
+
+export type VideoExportQuality = "draft" | "standard" | "high";
+
+export type VideoExportStage =
+  | "checking"
+  | "rendering_frames"
+  | "mixing_audio"
+  | "encoding"
+  | "finalizing";
+
+export interface FfmpegStatus {
+  available: boolean;
+  path?: string;
+  version?: string;
+  source?: "bundled" | "homebrew" | "system" | "path";
+  reason?: string;
+}
+
+export interface VideoExportProgress {
+  jobId: string;
+  stage: VideoExportStage;
+  /** Overall export percentage 0..100. */
+  percent: number;
+  current?: number;
+  total?: number;
+  detail?: string;
+}
+
+export interface VideoExportSegmentSpec {
+  /** Path relative to `<projectDir>/cache/export_<jobId>/`, e.g. `frames/f_00000_speech.png`. */
+  frameRelPath: string;
+  /** Path relative to `<projectDir>`, e.g. `audio/lines/ln-1.wav`, or `null` for a silent pause beat. */
+  audioFile: string | null;
+  /** Exact duration of this segment in integer ms. */
+  durationMs: number;
+  /** Line index in `VideoTimeline.lines` that owns this beat. */
+  lineIndex: number;
+  /** True for spoken dialogue beat (with subtitle & speaker highlight), false for silent pause beat. */
+  isSpeech: boolean;
+}
+
+export interface VideoExportPlan {
+  jobId: string;
+  projectDir: string;
+  outputPath: string;
+  format: VideoFormat;
+  width: number;
+  height: number;
+  fps: number;
+  quality: VideoExportQuality;
+  totalDurationMs: number;
+  segments: VideoExportSegmentSpec[];
+  /** Exact timestamps (in ms) where a new scene begins with a `fade` transition. */
+  fadeBoundariesMs: number[];
+}
+
+export interface VideoExportResult {
+  outputPath: string;
+  bytes: number;
+  durationSec: number;
+  width: number;
+  height: number;
+}
+
+export type VideoExportErrorCode =
+  | "ffmpeg_missing"
+  | "missing_files"
+  | "invalid_timeline"
+  | "ffmpeg_failed"
+  | "cancelled"
+  | "io"
+  | "unknown";
+
+export class VideoExportError extends Error {
+  constructor(
+    public code: VideoExportErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "VideoExportError";
+  }
+}
+
+/** Host video export transport (implemented via Rust + FFmpeg in `src-tauri/src/video.rs`, fakes in tests). */
+export interface VideoExportTransport {
+  checkFfmpeg(): Promise<FfmpegStatus>;
+  pathExists(path: string): Promise<boolean>;
+  renderMp4(
+    plan: VideoExportPlan,
+    onProgress?: (progress: VideoExportProgress) => void,
+  ): Promise<VideoExportResult>;
+  cancelExport(jobId: string): Promise<void>;
+  cleanupTempJob(projectDir: string, jobId: string): Promise<void>;
+}

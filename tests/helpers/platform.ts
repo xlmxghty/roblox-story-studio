@@ -12,6 +12,13 @@ import {
   type TtsTransport,
 } from "../../src/core/audio/types";
 import type { PickedFile } from "../../src/core/types";
+import {
+  VideoExportError,
+  type FfmpegStatus,
+  type VideoExportPlan,
+  type VideoExportResult,
+  type VideoExportTransport,
+} from "../../src/core/video/types";
 import type { PickKind, Platform, SecretName } from "../../src/platform/types";
 import { nodeFs } from "./nodeFs";
 
@@ -32,6 +39,12 @@ export interface FakePlatform extends Platform {
   openedUrls: string[];
   openUrlErrors: Error[];
   copiedTexts: string[];
+  saveVideoPathQueue: (string | null)[];
+  ffmpegStatus: FfmpegStatus;
+  videoExportCalls: VideoExportPlan[];
+  videoExportAnswers: (VideoExportResult | Error)[];
+  videoExportCancelledIds: string[];
+  videoExportCleanedIds: string[];
 }
 
 export function fakePlatform(root: string): FakePlatform {
@@ -92,8 +105,25 @@ export function fakePlatform(root: string): FakePlatform {
     openedUrls: [],
     openUrlErrors: [],
     copiedTexts: [],
+    saveVideoPathQueue: [],
+    ffmpegStatus: {
+      available: true,
+      path: "/opt/homebrew/bin/ffmpeg",
+      version: "ffmpeg version 9.0.2",
+      source: "homebrew",
+    },
+    videoExportCalls: [],
+    videoExportAnswers: [],
+    videoExportCancelledIds: [],
+    videoExportCleanedIds: [],
     async pickFiles(_k: PickKind) {
       return p.queue.shift() ?? [];
+    },
+    async pickSaveVideoPath(defaultPath: string) {
+      if (p.saveVideoPathQueue.length > 0) {
+        return p.saveVideoPathQueue.shift() ?? null;
+      }
+      return defaultPath;
     },
     async revealInFinder() {},
     async openExternalUrl(url: string) {
@@ -205,6 +235,45 @@ export function fakePlatform(root: string): FakePlatform {
         return a;
       },
     } satisfies PiperTransport,
+    videoExport: {
+      async checkFfmpeg() {
+        return p.ffmpegStatus;
+      },
+      async pathExists(path: string) {
+        return nodeFs.exists(path);
+      },
+      async renderMp4(plan, onProgress) {
+        p.videoExportCalls.push(plan);
+        onProgress?.({ jobId: plan.jobId, stage: "mixing_audio", percent: 40 });
+        onProgress?.({ jobId: plan.jobId, stage: "encoding", percent: 75 });
+        const ans = p.videoExportAnswers.shift();
+        if (ans instanceof Error) throw ans;
+        if (ans) {
+          onProgress?.({ jobId: plan.jobId, stage: "finalizing", percent: 100 });
+          return ans;
+        }
+        // Default mock writes a valid placeholder MP4 file on disk so tests can inspect output.
+        const outBytes = new Uint8Array(2048);
+        outBytes.set([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32], 0);
+        await nodeFs.writeBytes(plan.outputPath, outBytes);
+        onProgress?.({ jobId: plan.jobId, stage: "finalizing", percent: 100 });
+        return {
+          outputPath: plan.outputPath,
+          bytes: outBytes.byteLength,
+          durationSec: plan.totalDurationMs / 1000,
+          width: plan.width,
+          height: plan.height,
+        };
+      },
+      async cancelExport(jobId: string) {
+        p.videoExportCancelledIds.push(jobId);
+      },
+      async cleanupTempJob(_projectDir: string, jobId: string) {
+        p.videoExportCleanedIds.push(jobId);
+      },
+    } satisfies VideoExportTransport,
   };
   return p;
 }
+
+export { VideoExportError };

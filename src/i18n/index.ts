@@ -1,6 +1,7 @@
 import { AppError, type Lang } from "../core/types";
 import { AnalysisCancelled, GeminiError, InvalidAiResponse } from "../core/analysis/gemini";
 import { PiperError, TtsCancelled, TtsError, TtsSpeakerMissingError } from "../core/audio/types";
+import { VideoExportError } from "../core/video/types";
 import { en, type Dict } from "./en";
 import { ru } from "./ru";
 
@@ -52,7 +53,25 @@ function describePiper(e: PiperError, t: Translate): string {
   }
 }
 
+function describeVideoExport(e: VideoExportError, t: Translate): string {
+  switch (e.code) {
+    case "ffmpeg_missing":
+      return t("errVideoFfmpegMissing");
+    case "missing_files":
+      return t("errVideoMissingFiles");
+    case "invalid_timeline":
+      return t("errVideoInvalidTimeline");
+    case "cancelled":
+      return t("videoExportCancelled");
+    case "ffmpeg_failed":
+      return t("errVideoFfmpegFailed", { msg: e.message });
+    default:
+      return t("errGeneric", { msg: e.message });
+  }
+}
+
 export function describeError(e: unknown, t: Translate): string {
+  if (e instanceof VideoExportError) return describeVideoExport(e, t);
   if (e instanceof PiperError) return describePiper(e, t);
   if (e instanceof GeminiError || e instanceof TtsError) return describeGemini(e, t);
   if (e instanceof TtsSpeakerMissingError) {

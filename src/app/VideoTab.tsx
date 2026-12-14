@@ -9,10 +9,20 @@ import { join } from "../core/fs";
 import { slugify } from "../core/repository";
 import type { ImageMime, ProjectData } from "../core/types";
 import { detectImageHasAlpha, renderVideoFrame, type LoadedImageAsset } from "../core/video/compositor";
+import { exportProjectVideo } from "../core/video/exporter";
 import { computeFrameLayout, type LayoutCharacterInput } from "../core/video/layout";
 import { generateSrt } from "../core/video/srt";
 import { buildVideoTimeline, formatDurationMs } from "../core/video/timeline";
-import type { ReadinessIssue, ReadinessTargetTab, SubtitlePosition } from "../core/video/types";
+import {
+  VideoExportError,
+  type FfmpegStatus,
+  type ReadinessIssue,
+  type ReadinessTargetTab,
+  type SubtitlePosition,
+  type VideoExportProgress,
+  type VideoExportQuality,
+  type VideoExportResult,
+} from "../core/video/types";
 import type { Key } from "../i18n";
 import { useApp } from "./context";
 import { Segmented } from "./Segmented";
@@ -83,7 +93,7 @@ export function VideoTab(props: {
   data: ProjectData;
   onNavigateTab?: (tab: ReadinessTargetTab) => void;
 }) {
-  const { repo, platform, t, err } = useApp();
+  const { repo, platform, t, err, confirm } = useApp();
   const { dir, data, onNavigateTab } = props;
 
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
@@ -102,6 +112,38 @@ export function VideoTab(props: {
   const [selectedLineIndex, setSelectedLineIndex] = useState(0);
   const [savedSrtRelPath, setSavedSrtRelPath] = useState<string | null>(null);
   const [savingSrt, setSavingSrt] = useState(false);
+
+  // Stage V3 MP4 export state
+  const defaultExportPath = useMemo(
+    () => join(dir, "renders", `${slugify(data.name)}_${data.format.replace(":", "x")}.mp4`),
+    [dir, data.name, data.format],
+  );
+  const [customOutputPath, setCustomOutputPath] = useState<string | null>(null);
+  const [quality, setQuality] = useState<VideoExportQuality>("standard");
+  const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<VideoExportProgress | null>(null);
+  const [exportResult, setExportResult] = useState<VideoExportResult | null>(null);
+  const [exportMsg, setExportMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
+
+  const outputPath = customOutputPath ?? defaultExportPath;
+
+  const checkFfmpeg = useCallback(async () => {
+    if (!platform.videoExport) {
+      setFfmpegStatus({ available: false, reason: "Video export transport is unavailable" });
+      return;
+    }
+    const st = await platform.videoExport.checkFfmpeg();
+    setFfmpegStatus(st);
+  }, [platform.videoExport]);
+
+  useEffect(() => {
+    void checkFfmpeg();
+    return () => {
+      exportAbortRef.current?.abort();
+    };
+  }, [checkFfmpeg]);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const charSignature = useMemo(
@@ -361,6 +403,96 @@ export function VideoTab(props: {
     }
   }
 
+  async function onChooseSaveLocation() {
+    if (!platform.pickSaveVideoPath) return;
+    setErrorMsg(null);
+    try {
+      const chosen = await platform.pickSaveVideoPath(outputPath);
+      if (chosen) {
+        setCustomOutputPath(chosen);
+      }
+    } catch (e) {
+      setErrorMsg(err(e));
+    }
+  }
+
+  function formatExportStage(p: VideoExportProgress): string {
+    switch (p.stage) {
+      case "checking":
+        return t("videoStageChecking");
+      case "rendering_frames":
+        return t("videoStageRenderingFrames", { current: p.current ?? 0, total: p.total ?? 0 });
+      case "mixing_audio":
+        return t("videoStageMixingAudio");
+      case "encoding":
+        return t("videoStageEncoding", { pct: p.percent });
+      case "finalizing":
+        return t("videoStageFinalizing");
+    }
+  }
+
+  async function onExportMp4() {
+    if (!analysis || !platform.videoExport) return;
+    setErrorMsg(null);
+    setExportMsg(null);
+    setExportResult(null);
+
+    const exists = await platform.videoExport.pathExists(outputPath).catch(() => false);
+    if (exists) {
+      const ok = await confirm(t("videoOverwriteConfirm", { path: outputPath }));
+      if (!ok) return;
+    }
+
+    const ctrl = new AbortController();
+    exportAbortRef.current = ctrl;
+    setExporting(true);
+    setExportProgress({ jobId: "", stage: "checking", percent: 0 });
+
+    try {
+      const res = await exportProjectVideo({
+        dir,
+        project: data,
+        analysis,
+        timeline,
+        outputPath,
+        quality,
+        subtitlePosition,
+        fs: platform.fs,
+        transport: platform.videoExport,
+        bgAssets,
+        charAssets,
+        charHasAlpha,
+        missingBackgroundLabel: t("videoMissingBgCanvas"),
+        signal: ctrl.signal,
+        onProgress: (p) => setExportProgress(p),
+      });
+      setExportResult(res);
+      const mb = Math.max(0.01, res.bytes / (1024 * 1024)).toFixed(2);
+      setExportMsg({
+        ok: true,
+        text: t("videoExportDone", {
+          path: res.outputPath,
+          mb,
+          res: `${res.width}×${res.height}`,
+          sec: res.durationSec.toFixed(1),
+        }),
+      });
+    } catch (e) {
+      if (e instanceof VideoExportError && e.code === "cancelled") {
+        setExportMsg({ ok: false, text: t("videoExportCancelled") });
+      } else {
+        setExportMsg({ ok: false, text: err(e) });
+      }
+    } finally {
+      setExporting(false);
+      exportAbortRef.current = null;
+    }
+  }
+
+  function onCancelExport() {
+    exportAbortRef.current?.abort();
+  }
+
   if (loading) return null;
 
   return (
@@ -400,16 +532,103 @@ export function VideoTab(props: {
           </div>
         </div>
 
-        <p className="muted small" style={{ marginTop: 6, marginBottom: 0 }}>
-          {t("videoExportNextStageNote")}
-        </p>
-
         {savedSrtRelPath && (
           <div className="row wrap" style={{ marginTop: 8 }} role="status">
             <span className="small">{t("videoSrtSaved", { path: savedSrtRelPath })}</span>
             <button className="btn" onClick={() => void platform.revealInFinder(join(dir, savedSrtRelPath))}>
               {t("showInFinder")}
             </button>
+          </div>
+        )}
+      </div>
+
+      {/* Stage V3: Local FFmpeg MP4 Export Panel */}
+      <div className="card panel" data-testid="video-export-panel">
+        <div className="row between wrap" style={{ marginBottom: 8 }}>
+          <h3 style={{ margin: 0 }}>{t("videoExportTitle")}</h3>
+          <div className="row wrap">
+            {ffmpegStatus?.available ? (
+              <span className="badge" title={ffmpegStatus.version ?? ffmpegStatus.path}>
+                {t("videoFfmpegReady", { source: ffmpegStatus.source ?? "system" })}
+              </span>
+            ) : (
+              <>
+                <span className="badge warn">{t("videoFfmpegMissing")}</span>
+                <button className="btn" disabled={exporting} onClick={() => void checkFfmpeg()}>
+                  {t("videoFfmpegRecheckBtn")}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="row between wrap" style={{ marginBottom: 10 }}>
+          <div className="row wrap" style={{ flex: 1, minWidth: 240 }}>
+            <span className="small muted">{t("videoSavePathLabel")}:</span>
+            <code className="path small" data-testid="video-output-path">
+              {outputPath}
+            </code>
+            <button className="btn" disabled={exporting} onClick={() => void onChooseSaveLocation()}>
+              {t("videoChooseSavePathBtn")}
+            </button>
+          </div>
+        </div>
+
+        <div className="row between wrap" style={{ marginBottom: 8 }}>
+          <Segmented
+            label={t("videoQualityLabel")}
+            value={quality}
+            onChange={(q) => !exporting && setQuality(q)}
+            options={[
+              { value: "draft", label: t("videoQualityDraft") },
+              { value: "standard", label: t("videoQualityStandard") },
+              { value: "high", label: t("videoQualityHigh") },
+            ]}
+          />
+
+          <div className="row wrap">
+            {!exporting ? (
+              <button
+                className="btn primary"
+                disabled={!timeline.readyForExport || !ffmpegStatus?.available || !platform.videoExport}
+                onClick={() => void onExportMp4()}
+              >
+                {t("videoExportBtn")}
+              </button>
+            ) : (
+              <button className="btn" onClick={onCancelExport}>
+                {t("videoCancelExportBtn")}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {!timeline.readyForExport && !exporting && (
+          <p className="muted small" style={{ marginTop: 4, marginBottom: 0 }}>
+            {t("videoExportBlockedHint")}
+          </p>
+        )}
+
+        {exporting && exportProgress && (
+          <div style={{ marginTop: 10 }} role="status" data-testid="video-export-progress">
+            <div className="row between">
+              <span className="small">{formatExportStage(exportProgress)}</span>
+              <span className="small muted">{exportProgress.percent}%</span>
+            </div>
+            <div className="progress-bar">
+              <div className="progress-fill" style={{ width: `${exportProgress.percent}%` }} />
+            </div>
+          </div>
+        )}
+
+        {exportMsg && (
+          <div className="row between wrap" style={{ marginTop: 10 }} role="status" data-testid="video-export-status">
+            <span className={exportMsg.ok ? "small" : "error"}>{exportMsg.text}</span>
+            {exportResult && (
+              <button className="btn" onClick={() => void platform.revealInFinder(exportResult.outputPath)}>
+                {t("showInFinder")}
+              </button>
+            )}
           </div>
         )}
       </div>
