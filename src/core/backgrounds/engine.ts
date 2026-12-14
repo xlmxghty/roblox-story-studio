@@ -1,9 +1,9 @@
 import type { AnalysisLocation } from "../analysis/types";
 import { basename, join, type FileSystem } from "../fs";
 import { sha256Hex } from "../hash";
-import { assertValidImage, classifyAspectRatio, readImageDimensions } from "../images";
+import { assertValidImage, classifyAspectRatio, readImageDimensions, type BackgroundAspectRatio } from "../images";
 import type { ProjectRepository } from "../repository";
-import { AppError, type PickedFile, type VideoFormat } from "../types";
+import { AppError, type ImageMime, type PickedFile, type VideoFormat } from "../types";
 import type {
   BackgroundAsset,
   BackgroundImageGenerator,
@@ -36,20 +36,83 @@ export function inspectBackgroundStatus(
   return "ready";
 }
 
-/** Recommended target dimensions for future free AI background generation by video format. */
+export const NANO_BANANA_MODEL_ID = "gemini-nano-banana-3";
+export const NANO_BANANA_MODEL_LABEL = "Nano Banana 3";
+export const NANO_BANANA_PROVIDER = `google-ai-studio:${NANO_BANANA_MODEL_ID}`;
+export const AI_STUDIO_FALLBACK_URL = "https://aistudio.google.com/";
+
+/** Builds the Google AI Studio URL for Nano Banana 3, falling back to the AI Studio home URL if modelId is empty. */
+export function buildAiStudioUrl(modelId: string = NANO_BANANA_MODEL_ID): string {
+  const trimmed = modelId.trim();
+  if (!trimmed) return AI_STUDIO_FALLBACK_URL;
+  return `https://aistudio.google.com/prompts/new_chat?model=${encodeURIComponent(trimmed)}`;
+}
+
+/** Recommended target dimensions for background generation by video format. */
 export function targetDimensionsForFormat(format: VideoFormat): { width: number; height: number } {
   return format === "9:16" ? { width: 768, height: 1344 } : { width: 1344, height: 768 };
 }
 
-/** Builds a clean descriptive prompt from a story location for future AI background generators. */
+/**
+ * Builds an English prompt tailored for Nano Banana 3:
+ * - stylized high-quality Roblox 3D environment with cinematic lighting and rich scenery;
+ * - open composition suitable for compositing story characters on top later;
+ * - explicit 16:9 or 9:16 framing matching the project's video format;
+ * - strict prohibition of people, Roblox avatars, NPCs, silhouettes, crowds, faces, hands,
+ *   human shadows/reflections, photos of people, text, logos, and watermarks.
+ */
 export function buildBackgroundPrompt(
   location: Pick<AnalysisLocation, "name" | "description">,
   format: VideoFormat,
 ): string {
-  const orientation = format === "9:16" ? "vertical 9:16 composition" : "wide 16:9 composition";
+  const name = location.name.trim() || "Game Scene";
   const desc = location.description.trim();
-  const base = desc ? `${location.name.trim()} — ${desc}` : location.name.trim();
-  return `Roblox-style 3D game environment background, ${base}, ${orientation}, vibrant lighting, no text, no characters`;
+  const formatLine =
+    format === "9:16"
+      ? "Aspect ratio: 9:16 vertical portrait framing for short-form video."
+      : "Aspect ratio: 16:9 horizontal widescreen framing for YouTube video.";
+
+  const locationLines = desc
+    ? `Location: ${name}.\nScene details: ${desc}.`
+    : `Location: ${name}.`;
+
+  return [
+    "Create a high-quality stylized 3D Roblox-style game environment background.",
+    locationLines,
+    formatLine,
+    "Style & lighting: polished stylized 3D game art inspired by modern Roblox worlds, cinematic lighting, rich atmospheric depth, crisp architecture and props, vivid color harmony.",
+    "Composition: clean, open midground and foreground floor/space designed as a backdrop so characters can be placed on top later in video editing; eye-level camera angle.",
+    "STRICTLY FORBIDDEN (empty environment ONLY): NO people, NO humans, NO Roblox avatars, NO NPCs, NO humanoid figures, NO silhouettes, NO crowds, NO faces, NO hands, NO human shadows, NO reflections of people in glass/mirrors/water, NO portraits or photographs of people, NO text, NO readable signs, NO logos, NO UI elements, NO watermarks.",
+  ].join("\n\n");
+}
+
+export interface InspectedBackgroundCandidate {
+  file: PickedFile;
+  mime: ImageMime;
+  width: number;
+  height: number;
+  aspectRatio: BackgroundAspectRatio;
+  formatMatches: boolean;
+}
+
+/** Validates a pasted, dropped, or picked image (PNG/JPEG/WebP) and checks its aspect ratio before import. */
+export function inspectCandidateImage(
+  file: PickedFile,
+  projectFormat: VideoFormat,
+): InspectedBackgroundCandidate {
+  const sniffed = assertValidImage(file.name, file.bytes);
+  const dims = readImageDimensions(file.bytes);
+  const width = dims?.width ?? 0;
+  const height = dims?.height ?? 0;
+  const aspectRatio = classifyAspectRatio(width, height);
+  return {
+    file,
+    mime: sniffed.mime,
+    width,
+    height,
+    aspectRatio,
+    formatMatches: aspectRatio === projectFormat,
+  };
 }
 
 function safeLocationSlug(locationId: string): string {

@@ -29,6 +29,9 @@ export interface FakePlatform extends Platform {
   piperModels: Map<string, PiperInstalledModel>;
   piperCalls: PiperSynthesisRequest[];
   piperAnswers: (Uint8Array | Error)[];
+  openedUrls: string[];
+  openUrlErrors: Error[];
+  copiedTexts: string[];
 }
 
 export function fakePlatform(root: string): FakePlatform {
@@ -86,10 +89,21 @@ export function fakePlatform(root: string): FakePlatform {
     piperModels,
     piperCalls,
     piperAnswers,
+    openedUrls: [],
+    openUrlErrors: [],
+    copiedTexts: [],
     async pickFiles(_k: PickKind) {
       return p.queue.shift() ?? [];
     },
     async revealInFinder() {},
+    async openExternalUrl(url: string) {
+      p.openedUrls.push(url);
+      const err = p.openUrlErrors.shift();
+      if (err) throw err;
+    },
+    async copyText(text: string) {
+      p.copiedTexts.push(text);
+    },
     secrets: {
       async has(n: SecretName) {
         return secretStore.has(n);

@@ -4,16 +4,18 @@ import type { Analysis, AnalysisLocation } from "../core/analysis/types";
 import {
   createDefaultBackgroundManifest,
   inspectBackgroundStatus,
+  NANO_BANANA_PROVIDER,
   removeLocationBackground,
   restoreLocationBackgroundVersion,
   saveLocationBackground,
 } from "../core/backgrounds/engine";
 import type { BackgroundAsset, BackgroundManifest, BackgroundStatus, LocationBackgroundEntry } from "../core/backgrounds/types";
 import { join } from "../core/fs";
-import type { VideoFormat } from "../core/types";
+import type { PickedFile, VideoFormat } from "../core/types";
 import type { Key } from "../i18n";
 import { useApp } from "./context";
 import { formatDate, useProjectImage } from "./hooks";
+import { NanoBananaModal } from "./NanoBananaModal";
 
 const BG_STATUS_KEY: Record<BackgroundStatus, Key> = {
   ready: "bgStatusReady",
@@ -115,12 +117,26 @@ function LocationBackgroundCard(props: {
   projectFormat: VideoFormat;
   busy: boolean;
   onUpload: () => void;
+  onGenerateNanoBanana: () => void;
   onDelete: () => void;
   onPreview: (asset: BackgroundAsset) => void;
   onRestore: (assetId: string) => void;
 }) {
   const { t } = useApp();
-  const { dir, location, sceneNumbers, entry, status, projectFormat, busy, onUpload, onDelete, onPreview, onRestore } = props;
+  const {
+    dir,
+    location,
+    sceneNumbers,
+    entry,
+    status,
+    projectFormat,
+    busy,
+    onUpload,
+    onGenerateNanoBanana,
+    onDelete,
+    onPreview,
+    onRestore,
+  } = props;
   const active = status === "missing" ? null : (entry?.active ?? null);
   const url = useProjectImage(dir, active?.file, active?.mime);
 
@@ -179,7 +195,10 @@ function LocationBackgroundCard(props: {
         )}
 
         <div className="row wrap" style={{ marginTop: 8 }}>
-          <button className="btn primary" disabled={busy} onClick={onUpload}>
+          <button className="btn primary" disabled={busy} onClick={onGenerateNanoBanana}>
+            {t("nbOpenBtn")}
+          </button>
+          <button className="btn" disabled={busy} onClick={onUpload}>
             {active ? t("bgReplaceBtn") : t("bgUploadBtn")}
           </button>
           {active && (
@@ -227,6 +246,7 @@ export function BackgroundsTab(props: { dir: string; format: VideoFormat }) {
   const [busyLocId, setBusyLocId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ locationName: string; asset: BackgroundAsset } | null>(null);
+  const [nanoBananaLoc, setNanoBananaLoc] = useState<AnalysisLocation | null>(null);
 
   const checkActiveFiles = useCallback(
     async (m: BackgroundManifest): Promise<Record<string, boolean>> => {
@@ -311,6 +331,29 @@ export function BackgroundsTab(props: { dir: string; format: VideoFormat }) {
       setFileExistsMap(existsMap);
     } catch (e) {
       setErrorMsg(err(e));
+    } finally {
+      setBusyLocId(null);
+    }
+  }
+
+  async function onImportFromNanoBanana(loc: AnalysisLocation, opts: { file: PickedFile; prompt: string }) {
+    if (!manifest) return;
+    setErrorMsg(null);
+    setBusyLocId(loc.id);
+    try {
+      const res = await saveLocationBackground({
+        dir,
+        manifest,
+        location: loc,
+        file: opts.file,
+        source: "ai",
+        provider: NANO_BANANA_PROVIDER,
+        prompt: opts.prompt,
+        repo,
+      });
+      const existsMap = await checkActiveFiles(res.manifest);
+      setManifest(res.manifest);
+      setFileExistsMap(existsMap);
     } finally {
       setBusyLocId(null);
     }
@@ -415,6 +458,7 @@ export function BackgroundsTab(props: { dir: string; format: VideoFormat }) {
             projectFormat={format}
             busy={busyLocId === loc.id}
             onUpload={() => void onUpload(loc)}
+            onGenerateNanoBanana={() => setNanoBananaLoc(loc)}
             onDelete={() => void onDelete(loc)}
             onPreview={(asset) => setLightbox({ locationName: loc.name, asset })}
             onRestore={(assetId) => void onRestore(loc.id, assetId)}
@@ -428,6 +472,18 @@ export function BackgroundsTab(props: { dir: string; format: VideoFormat }) {
           locationName={lightbox.locationName}
           asset={lightbox.asset}
           onClose={() => setLightbox(null)}
+        />
+      )}
+
+      {nanoBananaLoc && (
+        <NanoBananaModal
+          location={nanoBananaLoc}
+          format={format}
+          hasExistingBackground={Boolean(
+            manifest?.locations[nanoBananaLoc.id]?.active && fileExistsMap[nanoBananaLoc.id],
+          )}
+          onImport={(opts) => onImportFromNanoBanana(nanoBananaLoc, opts)}
+          onClose={() => setNanoBananaLoc(null)}
         />
       )}
     </div>

@@ -8,7 +8,7 @@ import {
   rename,
   writeFile,
 } from "@tauri-apps/plugin-fs";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { documentDir } from "@tauri-apps/api/path";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -242,6 +242,36 @@ export async function createTauriPlatform(): Promise<Platform> {
       return files;
     },
     revealInFinder: (path) => revealItemInDir(path),
+    async openExternalUrl(url: string): Promise<void> {
+      const parsed = new URL(url);
+      if (parsed.protocol !== "https:" || parsed.hostname !== "aistudio.google.com") {
+        throw new Error(`Disallowed external URL: ${url}`);
+      }
+      await openUrl(url);
+    },
+    async copyText(text: string): Promise<void> {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(text);
+          return;
+        } catch {
+          /* fall back to execCommand below */
+        }
+      }
+      if (typeof document !== "undefined") {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "true");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (ok) return;
+      }
+      throw new Error("Clipboard write failed");
+    },
     secrets: tauriSecrets,
     settings: tauriSettings,
     gemini: tauriGemini,

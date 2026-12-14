@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { AnalysisBuilder } from "../src/core/analysis/builder";
 import {
+  AI_STUDIO_FALLBACK_URL,
+  buildAiStudioUrl,
   buildBackgroundPrompt,
   createDefaultBackgroundManifest,
   generateLocationBackground,
   inspectBackgroundStatus,
+  inspectCandidateImage,
+  NANO_BANANA_MODEL_ID,
   removeLocationBackground,
   restoreLocationBackgroundVersion,
   saveLocationBackground,
@@ -246,5 +250,62 @@ describe("Scene background images engine & storage", () => {
     expect(res.asset.provider).toBe("local-mlx-mock");
     expect(res.asset.aspectRatio).toBe("9:16");
     expect(await nodeFs.exists(join(proj.dir, res.asset.file))).toBe(true);
+  });
+
+  it("builds Nano Banana 3 English prompt forbidding all characters/people/reflections for both 16:9 and 9:16 and builds AI Studio URL with fallback", () => {
+    const loc = { id: "loc_mall", name: "Торговый центр", description: "Яркий атриум с фонтаном и витринами" };
+    const prompt16 = buildBackgroundPrompt(loc, "16:9");
+    const prompt9 = buildBackgroundPrompt(loc, "9:16");
+
+    // Location name, description, Roblox 3D style, lighting, backdrop composition
+    expect(prompt16).toContain("Торговый центр");
+    expect(prompt16).toContain("Яркий атриум с фонтаном и витринами");
+    expect(prompt16).toMatch(/Roblox/i);
+    expect(prompt16).toMatch(/cinematic lighting/i);
+    expect(prompt16).toMatch(/characters can be placed on top/i);
+
+    // Format specificity
+    expect(prompt16).toMatch(/16:9.*horizontal widescreen/i);
+    expect(prompt9).toMatch(/9:16.*vertical portrait/i);
+
+    // Strict prohibitions
+    for (const forbidden of [
+      "NO people",
+      "NO Roblox avatars",
+      "NO NPCs",
+      "NO humanoid figures",
+      "NO silhouettes",
+      "NO crowds",
+      "NO faces",
+      "NO hands",
+      "NO human shadows",
+      "NO reflections of people",
+      "NO portraits or photographs of people",
+      "NO text",
+      "NO logos",
+      "NO watermarks",
+    ]) {
+      expect(prompt16).toContain(forbidden);
+    }
+
+    // AI Studio URLs
+    expect(buildAiStudioUrl()).toBe(`https://aistudio.google.com/prompts/new_chat?model=${NANO_BANANA_MODEL_ID}`);
+    expect(buildAiStudioUrl("")).toBe(AI_STUDIO_FALLBACK_URL);
+
+    // Candidate inspection across PNG, JPEG, WebP
+    const pngOk = inspectCandidateImage({ name: "a.png", bytes: makePng(1920, 1080, 3) }, "16:9");
+    expect(pngOk.mime).toBe("image/png");
+    expect(pngOk.formatMatches).toBe(true);
+    expect(pngOk.aspectRatio).toBe("16:9");
+
+    const jpgMismatch = inspectCandidateImage({ name: "b.jpg", bytes: makeJpeg(720, 1280) }, "16:9");
+    expect(jpgMismatch.mime).toBe("image/jpeg");
+    expect(jpgMismatch.formatMatches).toBe(false);
+    expect(jpgMismatch.aspectRatio).toBe("9:16");
+
+    const webpMatch = inspectCandidateImage({ name: "c.webp", bytes: makeWebpVp8x(1024, 1024) }, "9:16");
+    expect(webpMatch.mime).toBe("image/webp");
+    expect(webpMatch.aspectRatio).toBe("other");
+    expect(webpMatch.formatMatches).toBe(false);
   });
 });

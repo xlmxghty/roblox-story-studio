@@ -28,6 +28,10 @@ export interface Platform {
   /** Open a native file dialog and return the files' contents. Empty array = cancelled. */
   pickFiles(kind: PickKind, multiple: boolean): Promise<PickedFile[]>;
   revealInFinder(path: string): Promise<void>;
+  /** Open an allowed external HTTPS URL (e.g. Google AI Studio) in the user's default system browser. */
+  openExternalUrl?(url: string): Promise<void>;
+  /** Copy plain text (e.g. a generated background prompt) to the system clipboard. */
+  copyText?(text: string): Promise<void>;
   autosaveMs: number;
   secrets: Secrets;
   settings: AppSettings;

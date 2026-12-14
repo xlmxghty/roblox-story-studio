@@ -7,6 +7,13 @@
     "core:default",
     "dialog:allow-open",
     "opener:allow-reveal-item-in-dir",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://aistudio.google.com/" },
+        { "url": "https://aistudio.google.com/**" }
+      ]
+    },
     "fs:allow-read-file",
     "fs:allow-write-file",
     "fs:allow-read-dir",
