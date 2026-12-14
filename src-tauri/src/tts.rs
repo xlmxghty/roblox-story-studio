@@ -176,26 +176,34 @@ fn classify_http_error(status: u16, body: &Value, msg: &str, retry_after_sec: Op
                 || sig.contains("model overloaded")
                 || sig.contains("global")
                 || sig.contains("capacity");
+            // Check per-minute / per-second rate limits (RPM/TPM/RPS) BEFORE per-project quota,
+            // because Google's RPM quota IDs such as `GenerateRequestsPerMinutePerProjectPerModel`
+            // also contain `PerProject`.
+            let is_rate_limit = !is_global
+                && (sig.contains("rate_limit")
+                    || sig.contains("rate limit")
+                    || sig.contains("per minute")
+                    || sig.contains("perminute")
+                    || sig.contains("per_minute")
+                    || sig.contains("per second")
+                    || sig.contains("persecond")
+                    || sig.contains("per_second")
+                    || sig.contains("rpm")
+                    || sig.contains("tpm")
+                    || sig.contains("rps"));
             let is_project_quota = !is_global
+                && !is_rate_limit
                 && (sig.contains("perproject")
                     || sig.contains("per_project")
                     || sig.contains("per project")
                     || (sig.contains("perday") && sig.contains("project"))
                     || (sig.contains("daily") && sig.contains("project")));
-            let is_rate_limit = !is_global
-                && !is_project_quota
-                && (sig.contains("rate_limit")
-                    || sig.contains("rate limit")
-                    || sig.contains("per minute")
-                    || sig.contains("perminute")
-                    || sig.contains("rpm")
-                    || sig.contains("rps"));
             let scope = if is_global {
                 "account_or_model"
-            } else if is_project_quota {
-                "project_quota"
             } else if is_rate_limit {
                 "rate_limit"
+            } else if is_project_quota {
+                "project_quota"
             } else {
                 // Conservative default: ambiguous 429 pauses the whole queue instead of rotating around it.
                 "account_or_model"
@@ -506,6 +514,30 @@ mod tests {
         assert_eq!(
             classify_http_error(403, &ambiguous_403, "Forbidden", None).error_scope,
             Some("account_or_model")
+        );
+
+        let rpm_per_project_429 = json!({
+            "error": {
+                "details": [{
+                    "violations": [{ "quotaId": "GenerateRequestsPerMinutePerProjectPerModel" }]
+                }]
+            }
+        });
+        assert_eq!(
+            classify_http_error(429, &rpm_per_project_429, "Quota exceeded", Some(25)).error_scope,
+            Some("rate_limit")
+        );
+
+        let tpm_per_project_429 = json!({
+            "error": {
+                "details": [{
+                    "violations": [{ "quotaId": "GenerateContentInputTokensPerModelPerMinutePerProject" }]
+                }]
+            }
+        });
+        assert_eq!(
+            classify_http_error(429, &tpm_per_project_429, "Tokens per minute exceeded", Some(30)).error_scope,
+            Some("rate_limit")
         );
 
         let project_429 = json!({

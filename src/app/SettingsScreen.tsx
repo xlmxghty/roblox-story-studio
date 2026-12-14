@@ -6,6 +6,7 @@ import {
   isProjectInCooldown,
   loadRateLimitConfig,
   migrateLegacyGeminiKey,
+  releaseExpiredCooldowns,
   removeGeminiProject,
   saveRateLimitConfig,
   selectAvailableProject,
@@ -112,8 +113,25 @@ function formatCooldownTime(iso?: string): string {
   return d.toLocaleString([], { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 
+function formatCooldownRemaining(iso: string | undefined, nowMs: number, uiLang: "ru" | "en"): string {
+  if (!iso) return "";
+  const untilMs = Date.parse(iso);
+  if (!Number.isFinite(untilMs) || untilMs <= nowMs) return "";
+  const totalMin = Math.max(1, Math.ceil((untilMs - nowMs) / 60_000));
+  const hours = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  if (uiLang === "ru") {
+    if (hours > 0 && mins > 0) return `${hours} ч ${mins} мин`;
+    if (hours > 0) return `${hours} ч`;
+    return `${totalMin} мин`;
+  }
+  if (hours > 0 && mins > 0) return `${hours}h ${mins}m`;
+  if (hours > 0) return `${hours}h`;
+  return `${totalMin}m`;
+}
+
 function GeminiTtsProjectsSettings() {
-  const { t, err, platform, confirm } = useApp();
+  const { t, uiLang, err, platform, confirm } = useApp();
   const [projects, setProjects] = useState<GeminiApiProject[]>([]);
   const [rateCfg, setRateCfg] = useState<GeminiRateLimitConfig>(() => loadRateLimitConfig(platform.settings));
   const [name, setName] = useState("");
@@ -123,7 +141,8 @@ function GeminiTtsProjectsSettings() {
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const reload = useCallback(async () => {
-    const list = await migrateLegacyGeminiKey(platform.secrets, platform.settings);
+    await migrateLegacyGeminiKey(platform.secrets, platform.settings);
+    const list = releaseExpiredCooldowns(platform.settings, Date.now());
     setProjects(list);
   }, [platform.secrets, platform.settings]);
 
@@ -240,9 +259,13 @@ function GeminiTtsProjectsSettings() {
                   <small className="muted">
                     {t("geminiProjectUsage", {
                       used: p.successfulRequestsInCycle,
-                      cap: rateCfg.maxRequestsPerProjectCycle,
                     })}
-                    {cooling && p.cooldownUntil ? ` · ${t("geminiProjectCooldownUntil", { time: formatCooldownTime(p.cooldownUntil) })}` : ""}
+                    {cooling && p.cooldownUntil
+                      ? ` · ${t("geminiProjectCooldownUntil", {
+                          time: formatCooldownTime(p.cooldownUntil),
+                          left: formatCooldownRemaining(p.cooldownUntil, nowMs, uiLang),
+                        })}`
+                      : ""}
                   </small>
                 </div>
                 <div className="row wrap">
@@ -321,30 +344,6 @@ function GeminiTtsProjectsSettings() {
               aria-label={t("geminiRateMinInterval")}
               value={rateCfg.minIntervalSec}
               onChange={(e) => updateRate({ minIntervalSec: Number(e.target.value) })}
-            />
-          </label>
-          <label className="inline">
-            <span>{t("geminiRateProjectCap")}</span>
-            <input
-              type="number"
-              min={1}
-              max={1000}
-              style={{ width: 72 }}
-              aria-label={t("geminiRateProjectCap")}
-              value={rateCfg.maxRequestsPerProjectCycle}
-              onChange={(e) => updateRate({ maxRequestsPerProjectCycle: Number(e.target.value) })}
-            />
-          </label>
-          <label className="inline">
-            <span>{t("geminiRateCooldownHours")}</span>
-            <input
-              type="number"
-              min={1}
-              max={168}
-              style={{ width: 72 }}
-              aria-label={t("geminiRateCooldownHours")}
-              value={rateCfg.projectCooldownHours}
-              onChange={(e) => updateRate({ projectCooldownHours: Number(e.target.value) })}
             />
           </label>
         </div>

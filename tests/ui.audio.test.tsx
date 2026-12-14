@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { App } from "../src/app/App";
 import { AppProvider } from "../src/app/context";
 import { AnalysisBuilder } from "../src/core/analysis/builder";
-import { addGeminiProject, loadGeminiProjects } from "../src/core/audio/geminiProjects";
+import { addGeminiProject, loadGeminiProjects, putProjectOnCooldown, recordProjectTtsSuccess } from "../src/core/audio/geminiProjects";
 import { DEFAULT_TTS_MODEL, TtsError } from "../src/core/audio/types";
 import { encodePcmToWav } from "../src/core/audio/wav";
 import { ProjectRepository } from "../src/core/repository";
@@ -208,5 +208,27 @@ describe("UI: Audio / TTS tab (Stage 2)", () => {
     expect(p.ttsCalls).toHaveLength(1);
     expect(p.ttsCalls[0]?.secretName).toBe(projKey.secretName);
     expect(loadGeminiProjects(p.settings)[0]?.successfulRequestsInCycle).toBe(1);
+  });
+
+  it("shows informational usage count and remaining adaptive cooldown in Settings without artificial 10-req/24h cap fields", async () => {
+    const user = userEvent.setup();
+    const p = fakePlatform(tempRoot());
+    const projKey = await addGeminiProject(p.secrets, p.settings, {
+      name: "Adaptive Project",
+      apiKey: "AIzaSyAdaptiveSettings12345678",
+    });
+    for (let i = 0; i < 12; i++) {
+      recordProjectTtsSuccess(p.settings, projKey.id);
+    }
+    putProjectOnCooldown(p.settings, projKey.id, Date.now(), "Daily quota exhausted");
+
+    mount(p, "ru");
+    await user.click(await screen.findByRole("button", { name: "Настройки" }));
+
+    const section = await screen.findByTestId("gemini-projects-section");
+    expect(within(section).getByText(/Успешных запросов: 12/)).toBeTruthy();
+    expect(within(section).getByText(/осталось 15 мин/)).toBeTruthy();
+    expect(within(section).queryByLabelText(/Лимит успешных запросов/i)).toBeNull();
+    expect(within(section).queryByLabelText(/Кулдаун проекта/i)).toBeNull();
   });
 });

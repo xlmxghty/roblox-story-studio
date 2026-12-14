@@ -30,9 +30,11 @@ export interface GeminiApiProject {
   maskedKey: string;
   enabled: boolean;
   status: GeminiProjectStatus;
-  /** Number of confirmed successful Gemini TTS requests in the current conservative cycle. */
+  /** Informational count of confirmed successful Gemini TTS requests for this project. */
   successfulRequestsInCycle: number;
-  /** ISO timestamp until which this project is paused (24h conservative cooldown or quota reset). */
+  /** Number of consecutive confirmed per-project quota (429) hits since the last successful request. */
+  consecutiveQuotaHits: number;
+  /** ISO timestamp until which this project is paused (adaptive quota cooldown or Retry-After). */
   cooldownUntil?: string;
   lastError?: string;
   lastCheckedAt?: string;
@@ -44,18 +46,29 @@ export interface GeminiRateLimitConfig {
   maxRequestsPerMinute: number;
   /** Global minimum interval in seconds between consecutive Gemini TTS requests (default: 20). */
   minIntervalSec: number;
-  /** Conservative cap of successful TTS requests per project before a 24h cooldown (default: 10). */
-  maxRequestsPerProjectCycle: number;
-  /** Cooldown duration in hours after hitting the per-project cap or confirmed project daily quota (default: 24). */
-  projectCooldownHours: number;
 }
 
 export const DEFAULT_GEMINI_RATE_LIMIT: GeminiRateLimitConfig = {
   maxRequestsPerMinute: 3,
   minIntervalSec: 20,
-  maxRequestsPerProjectCycle: 10,
-  projectCooldownHours: 24,
 };
+
+/**
+ * Progressive adaptive cooldown durations (in minutes) applied after consecutive confirmed
+ * per-project quota (HTTP 429 `project_quota`) responses: 15 → 30 → 60 → 120 → 240 min.
+ */
+export const ADAPTIVE_QUOTA_COOLDOWN_MINUTES = [15, 30, 60, 120, 240] as const;
+
+export function computeAdaptiveCooldownSec(consecutiveQuotaHits: number, retryAfterSec?: number): number {
+  if (typeof retryAfterSec === "number" && Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+    return Math.ceil(retryAfterSec);
+  }
+  const idx = Math.max(
+    0,
+    Math.min(ADAPTIVE_QUOTA_COOLDOWN_MINUTES.length - 1, Math.floor(consecutiveQuotaHits) - 1),
+  );
+  return ADAPTIVE_QUOTA_COOLDOWN_MINUTES[idx]! * 60;
+}
 
 export interface GeminiRateLimiterState {
   /** Timestamps (epoch ms) of recent Gemini TTS requests within the rolling 60s window. */
@@ -89,13 +102,9 @@ export function sanitizeLogText(text: string, knownSecrets: string[] = []): stri
 export function normalizeRateLimitConfig(cfg?: Partial<GeminiRateLimitConfig>): GeminiRateLimitConfig {
   const rpmRaw = Number(cfg?.maxRequestsPerMinute ?? DEFAULT_GEMINI_RATE_LIMIT.maxRequestsPerMinute);
   const intRaw = Number(cfg?.minIntervalSec ?? DEFAULT_GEMINI_RATE_LIMIT.minIntervalSec);
-  const capRaw = Number(cfg?.maxRequestsPerProjectCycle ?? DEFAULT_GEMINI_RATE_LIMIT.maxRequestsPerProjectCycle);
-  const cdRaw = Number(cfg?.projectCooldownHours ?? DEFAULT_GEMINI_RATE_LIMIT.projectCooldownHours);
   return {
     maxRequestsPerMinute: Number.isFinite(rpmRaw) ? Math.max(1, Math.min(60, Math.round(rpmRaw))) : 3,
     minIntervalSec: Number.isFinite(intRaw) ? Math.max(0, Math.min(300, Math.round(intRaw))) : 20,
-    maxRequestsPerProjectCycle: Number.isFinite(capRaw) ? Math.max(1, Math.min(1000, Math.round(capRaw))) : 10,
-    projectCooldownHours: Number.isFinite(cdRaw) ? Math.max(1, Math.min(168, Math.round(cdRaw))) : 24,
   };
 }
 
@@ -140,13 +149,29 @@ export function loadGeminiProjects(settings: AppSettings): GeminiApiProject[] {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(isProject).map((p) => ({
-      ...p,
-      successfulRequestsInCycle:
+    return parsed.filter(isProject).map((p) => {
+      const consecutiveQuotaHits =
+        typeof p.consecutiveQuotaHits === "number" && Number.isFinite(p.consecutiveQuotaHits)
+          ? Math.max(0, Math.floor(p.consecutiveQuotaHits))
+          : 0;
+      const successfulRequestsInCycle =
         typeof p.successfulRequestsInCycle === "number" && Number.isFinite(p.successfulRequestsInCycle)
           ? Math.max(0, Math.floor(p.successfulRequestsInCycle))
-          : 0,
-    }));
+          : 0;
+      // Safe migration from the removed artificial 10-request / 24h cap:
+      // previously, hitting the 10-request cap set `status: "quota_exhausted"` and `cooldownUntil`
+      // with NO `lastError` and `consecutiveQuotaHits === 0`. Clear that stale artificial cooldown
+      // on load so healthy projects are never left locked after upgrading.
+      const isLegacyArtificialCap =
+        p.status === "quota_exhausted" && Boolean(p.cooldownUntil) && !p.lastError && consecutiveQuotaHits === 0;
+      return {
+        ...p,
+        successfulRequestsInCycle,
+        consecutiveQuotaHits,
+        status: isLegacyArtificialCap ? (p.enabled ? "available" : "disabled") : p.status,
+        cooldownUntil: isLegacyArtificialCap ? undefined : p.cooldownUntil,
+      };
+    });
   } catch {
     return [];
   }
@@ -192,6 +217,7 @@ export async function migrateLegacyGeminiKey(
     enabled: true,
     status: "needs_check",
     successfulRequestsInCycle: 0,
+    consecutiveQuotaHits: 0,
     createdAt: ts,
   };
   const next = [migrated];
@@ -217,6 +243,10 @@ export async function addGeminiProject(
   // If another key already belongs to the same Google AI Studio Project, inherit its cycle count & cooldown.
   const sibling = gid ? list.find((p) => p.googleProjectId?.trim().toLowerCase() === gid.toLowerCase()) : undefined;
 
+  const nowIso = now();
+  const nowEpochMs = Date.parse(nowIso);
+  const siblingCooling = Boolean(sibling && isProjectInCooldown(sibling, nowEpochMs));
+
   const project: GeminiApiProject = {
     id,
     name: label,
@@ -225,10 +255,11 @@ export async function addGeminiProject(
     maskedKey: maskApiKey(trimmedKey),
     enabled: true,
     // New keys are NEVER assumed to have available quota until checked or tested.
-    status: sibling?.cooldownUntil ? "quota_exhausted" : "needs_check",
+    status: siblingCooling ? "quota_exhausted" : "needs_check",
     successfulRequestsInCycle: sibling?.successfulRequestsInCycle ?? 0,
-    cooldownUntil: sibling?.cooldownUntil,
-    createdAt: now(),
+    consecutiveQuotaHits: sibling?.consecutiveQuotaHits ?? 0,
+    cooldownUntil: siblingCooling ? sibling?.cooldownUntil : undefined,
+    createdAt: nowIso,
   };
   saveGeminiProjects(settings, [...list, project]);
   return project;
@@ -298,64 +329,87 @@ export function applyProjectGroupQuotaState(
 
 /**
  * Records one confirmed successful TTS request for `projectId` (and any sibling keys of the same
- * Google AI Studio Project). Once `successfulRequestsInCycle >= cfg.maxRequestsPerProjectCycle`
- * (default 10), places the project on a conservative cooldown (default 24 hours).
+ * Google AI Studio Project). The counter is purely informational — there is no artificial cap.
+ * Any success also resets `consecutiveQuotaHits` back to 0 and clears previous cooldown/error state.
  */
 export function recordProjectTtsSuccess(
   settings: AppSettings,
   projectId: string,
-  nowMs: number,
-): { projects: GeminiApiProject[]; enteredCooldown: boolean; cooldownUntil?: string } {
-  const cfg = loadRateLimitConfig(settings);
-  let enteredCooldown = false;
-  let cooldownUntil: string | undefined;
+  _nowMs?: number,
+): { projects: GeminiApiProject[] } {
+  const projects = applyProjectGroupQuotaState(settings, projectId, (p) => ({
+    status: p.enabled ? "available" : "disabled",
+    successfulRequestsInCycle: p.successfulRequestsInCycle + 1,
+    consecutiveQuotaHits: 0,
+    cooldownUntil: undefined,
+    lastError: undefined,
+  }));
 
-  const projects = applyProjectGroupQuotaState(settings, projectId, (p) => {
-    // Reset expired cooldown counter if a fresh cycle has begun.
-    const prevUntil = p.cooldownUntil ? Date.parse(p.cooldownUntil) : NaN;
-    const baseCount = Number.isFinite(prevUntil) && nowMs >= prevUntil ? 0 : p.successfulRequestsInCycle;
-    const nextCount = baseCount + 1;
-    if (nextCount >= cfg.maxRequestsPerProjectCycle) {
-      enteredCooldown = true;
-      cooldownUntil = new Date(nowMs + cfg.projectCooldownHours * 3600 * 1000).toISOString();
-      return {
-        status: p.enabled ? "quota_exhausted" : "disabled",
-        successfulRequestsInCycle: nextCount,
-        cooldownUntil,
-        lastError: undefined,
-      };
-    }
-    return {
-      status: p.enabled ? "available" : "disabled",
-      successfulRequestsInCycle: nextCount,
-      cooldownUntil: undefined,
-      lastError: undefined,
-    };
-  });
-
-  return { projects, enteredCooldown, cooldownUntil };
+  return { projects };
 }
 
 /**
- * Places a project (and any sibling keys sharing `googleProjectId`) on cooldown for `cooldownSec`
- * (default: 24h from `loadRateLimitConfig`).
+ * Places a project (and any sibling keys sharing `googleProjectId`) on progressive adaptive cooldown
+ * (`15 → 30 → 60 → 120 → 240` minutes) after a confirmed per-project quota 429.
+ * If Google provides a `Retry-After` delay (`retryAfterSec`), respects it instead of the table.
  */
 export function putProjectOnCooldown(
   settings: AppSettings,
   projectId: string,
   nowMs: number,
   reason: string,
-  cooldownSec?: number,
-): { projects: GeminiApiProject[]; cooldownUntil: string } {
-  const cfg = loadRateLimitConfig(settings);
-  const sec = cooldownSec && cooldownSec > 0 ? cooldownSec : cfg.projectCooldownHours * 3600;
+  retryAfterSec?: number,
+): { projects: GeminiApiProject[]; cooldownUntil: string; cooldownSec: number; consecutiveQuotaHits: number } {
+  const list = loadGeminiProjects(settings);
+  const target = list.find((p) => p.id === projectId);
+  const groupKey = target ? projectQuotaGroupKey(target) : undefined;
+  const prevHits = groupKey
+    ? list
+        .filter((p) => projectQuotaGroupKey(p) === groupKey)
+        .reduce((max, p) => Math.max(max, p.consecutiveQuotaHits ?? 0), 0)
+    : 0;
+  const nextHits = prevHits + 1;
+  const sec = computeAdaptiveCooldownSec(nextHits, retryAfterSec);
   const cooldownUntil = new Date(nowMs + sec * 1000).toISOString();
   const projects = applyProjectGroupQuotaState(settings, projectId, (p) => ({
     status: p.enabled ? "quota_exhausted" : "disabled",
+    consecutiveQuotaHits: nextHits,
     cooldownUntil,
     lastError: sanitizeLogText(reason),
   }));
-  return { projects, cooldownUntil };
+  return { projects, cooldownUntil, cooldownSec: sec, consecutiveQuotaHits: nextHits };
+}
+
+/**
+ * Automatically returns projects whose cooldown has expired back to the available pool without
+ * sending any dummy/test API calls. Preserves `consecutiveQuotaHits` until a real TTS request succeeds
+ * so repeated quota failures continue escalating cleanly (`15 → 30 → 60 → 120 → 240` min).
+ */
+export function releaseExpiredCooldowns(settings: AppSettings, nowMs: number): GeminiApiProject[] {
+  const list = loadGeminiProjects(settings);
+  let changed = false;
+  const next = list.map((p) => {
+    if (!p.cooldownUntil) return p;
+    const untilMs = Date.parse(p.cooldownUntil);
+    if (!Number.isFinite(untilMs) || nowMs >= untilMs) {
+      changed = true;
+      const recoveredStatus: GeminiProjectStatus = !p.enabled
+        ? "disabled"
+        : p.status === "quota_exhausted" || p.status === "rate_limited"
+          ? "available"
+          : p.status;
+      return {
+        ...p,
+        status: recoveredStatus,
+        cooldownUntil: undefined,
+      };
+    }
+    return p;
+  });
+  if (changed) {
+    saveGeminiProjects(settings, next);
+  }
+  return next;
 }
 
 /**
@@ -385,7 +439,6 @@ export async function checkGeminiProject(
       status: !target.enabled ? "disabled" : stillCooling ? "quota_exhausted" : "available",
       lastError: undefined,
       cooldownUntil: stillCooling ? target.cooldownUntil : undefined,
-      successfulRequestsInCycle: stillCooling ? target.successfulRequestsInCycle : 0,
       lastCheckedAt: ts,
     });
     return { project: updatedList.find((p) => p.id === projectId)!, ok: true };

@@ -7,10 +7,10 @@ import { resolveVoiceForLine, synthesizeLine } from "./engine";
 import {
   earliestCooldownEndMs,
   GlobalGeminiRateLimiter,
-  loadGeminiProjects,
   migrateLegacyGeminiKey,
   putProjectOnCooldown,
   recordProjectTtsSuccess,
+  releaseExpiredCooldowns,
   sanitizeLogText,
   selectAvailableProject,
   updateGeminiProject,
@@ -200,7 +200,7 @@ function makeQueueId(nowMs: number): string {
 /**
  * Executes or resumes a persistent, sequential TTS queue with:
  * - Global persistent rate limiting across all Gemini TTS projects and app restarts;
- * - Conservative per-project rotation (default 10 successful requests -> 24h cooldown);
+ * - Adaptive per-project rotation without artificial request caps (progressive 15 → 30 → 60 → 120 → 240 min cooldown on confirmed project quota 429);
  * - Strict error classification (never rotates around global account/org/model/billing limits);
  * - Immediate per-line WAV + manifest + queue persistence;
  * - Complete independence of local Piper lines from Gemini keys and rate limits.
@@ -391,7 +391,7 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
         return { state, manifest, projects };
       }
 
-      projects = loadGeminiProjects(opts.settings);
+      projects = releaseExpiredCooldowns(opts.settings, nowMs());
       const selected = selectAvailableProject(projects, nowMs(), {
         preferredId: state.activeProjectId,
         excludeIds: triedProjectIds,
@@ -478,14 +478,10 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
         });
         manifest = res.manifest;
 
-        // Track conservative per-project cycle count (default 10 -> 24h cooldown).
+        // Record informational success stats and reset any consecutive quota-hit streak.
+        // No artificial request cap: keep using this project as long as Google accepts requests.
         const successOutcome = recordProjectTtsSuccess(opts.settings, selected.id, nowMs());
         projects = successOutcome.projects;
-        if (successOutcome.enteredCooldown) {
-          // Clear preferred project so the next line rotates to the next available project.
-          state.activeProjectId = undefined;
-          state.activeProjectName = undefined;
-        }
 
         state.pendingLineIds.shift();
         if (!state.completedLineIds.includes(lineId)) state.completedLineIds.push(lineId);
@@ -531,7 +527,7 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
           continue;
         }
 
-        // C. Confirmed per-project quota exhaustion: put project on 24h (or Retry-After) cooldown and switch.
+        // C. Confirmed per-project quota exhaustion: apply progressive adaptive cooldown (or Retry-After) and switch.
         if (scope === "project_quota") {
           const cd = putProjectOnCooldown(opts.settings, selected.id, nowMs(), safeMsg, ttsErr.retryAfterSec);
           projects = cd.projects;
@@ -631,7 +627,7 @@ export async function synthesizeGeminiTtsDirect(
   while (true) {
     if (opts.signal?.aborted) throw new TtsCancelled();
 
-    const projects = loadGeminiProjects(opts.settings);
+    const projects = releaseExpiredCooldowns(opts.settings, nowMs());
     const selected = selectAvailableProject(projects, nowMs(), { excludeIds: triedProjectIds });
     if (!selected) {
       const hasAnyEnabled = projects.some((p) => p.enabled);

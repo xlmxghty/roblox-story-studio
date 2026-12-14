@@ -2,12 +2,15 @@ import { describe, expect, it } from "vitest";
 import { AnalysisBuilder } from "../src/core/analysis/builder";
 import { createDefaultAudioManifest } from "../src/core/audio/engine";
 import {
+  ADAPTIVE_QUOTA_COOLDOWN_MINUTES,
   addGeminiProject,
   checkGeminiProject,
   GEMINI_PROJECTS_SETTINGS_KEY,
   GlobalGeminiRateLimiter,
   loadGeminiProjects,
   migrateLegacyGeminiKey,
+  putProjectOnCooldown,
+  releaseExpiredCooldowns,
   removeGeminiProject,
   sanitizeLogText,
   saveRateLimitConfig,
@@ -251,8 +254,8 @@ describe("Gemini API projects manager, global rate limiter, and persistent TTS q
     expect(s2.p.ttsCalls.map((c) => c.secretName)).toEqual([g1.secretName]);
   });
 
-  it("10-11 & 14: rotates on confirmed project quota 429 & 10-req cap (24h cooldown), shares quota across same googleProjectId, pauses on global 429", async () => {
-    // A. Confirmed per-project quota 429 -> 24h cooldown on P1 (and its sibling key in same Google Project), switches to P2
+  it("10-11 & 14: no artificial 10-req cap, progressive adaptive cooldown (15->30->60->120->240 min), shares quota across googleProjectId, pauses on global 429", async () => {
+    // A. Confirmed per-project quota 429 -> 15 min initial adaptive cooldown on P1 (and its sibling key in same Google Project), switches to P2
     const s1 = await seedStory(1);
     const p1a = await addGeminiProject(s1.p.secrets, s1.p.settings, {
       name: "P1 Key A",
@@ -275,6 +278,7 @@ describe("Gemini API projects manager, global rate limiter, and persistent TTS q
       fakeWav(),
     );
     const clock1 = makeVirtualClock();
+    const t0 = clock1.nowMs();
     const r1 = await runAudioQueue({
       dir: s1.proj.dir,
       analysis: s1.analysis,
@@ -292,33 +296,35 @@ describe("Gemini API projects manager, global rate limiter, and persistent TTS q
     // Must skip p1b (same Google Project as p1a!) and rotate directly to p2
     expect(s1.p.ttsCalls.map((c) => c.secretName)).toEqual([p1a.secretName, p2.secretName]);
     const afterP1b = loadGeminiProjects(s1.p.settings).find((x) => x.id === p1b.id)!;
-    expect(afterP1b.cooldownUntil).toBeTruthy();
+    expect(afterP1b.cooldownUntil).toBe(new Date(t0 + 15 * 60 * 1000).toISOString());
+    expect(afterP1b.consecutiveQuotaHits).toBe(1);
 
-    // B. Conservative 10-request cycle cap -> automatic 24h cooldown and rotation to next project
-    const sCap = await seedStory(11);
-    const c1 = await addGeminiProject(sCap.p.secrets, sCap.p.settings, { name: "Cap1", apiKey: "AIzaSyCapOne11111111111111111" });
-    const c2 = await addGeminiProject(sCap.p.secrets, sCap.p.settings, { name: "Cap2", apiKey: "AIzaSyCapTwo22222222222222222" });
-    for (let i = 0; i < 11; i++) sCap.p.ttsAnswers.push(fakeWav());
+    // B. NO artificial 10-request cap: 15 consecutive successful requests stay on P1 without triggering cooldown
+    const sNoCap = await seedStory(15);
+    const c1 = await addGeminiProject(sNoCap.p.secrets, sNoCap.p.settings, { name: "NoCap1", apiKey: "AIzaSyCapOne11111111111111111" });
+    await addGeminiProject(sNoCap.p.secrets, sNoCap.p.settings, { name: "NoCap2", apiKey: "AIzaSyCapTwo22222222222222222" });
+    for (let i = 0; i < 15; i++) sNoCap.p.ttsAnswers.push(fakeWav());
     const clockCap = makeVirtualClock();
     const rCap = await runAudioQueue({
-      dir: sCap.proj.dir,
-      analysis: sCap.analysis,
-      manifest: sCap.manifest,
-      repo: sCap.repo,
+      dir: sNoCap.proj.dir,
+      analysis: sNoCap.analysis,
+      manifest: sNoCap.manifest,
+      repo: sNoCap.repo,
       fs: nodeFs,
-      settings: sCap.p.settings,
-      secrets: sCap.p.secrets,
-      transport: sCap.p.tts,
+      settings: sNoCap.p.settings,
+      secrets: sNoCap.p.secrets,
+      transport: sNoCap.p.tts,
       mode: "all",
       nowMs: clockCap.nowMs,
       sleep: clockCap.sleep,
     });
     expect(rCap.state.status).toBe("completed");
-    expect(sCap.p.ttsCalls.slice(0, 10).every((c) => c.secretName === c1.secretName)).toBe(true);
-    expect(sCap.p.ttsCalls[10]?.secretName).toBe(c2.secretName);
-    const c1State = loadGeminiProjects(sCap.p.settings).find((x) => x.id === c1.id)!;
-    expect(c1State.successfulRequestsInCycle).toBe(10);
-    expect(c1State.cooldownUntil).toBeTruthy();
+    expect(sNoCap.p.ttsCalls).toHaveLength(15);
+    expect(sNoCap.p.ttsCalls.every((c) => c.secretName === c1.secretName)).toBe(true);
+    const c1State = loadGeminiProjects(sNoCap.p.settings).find((x) => x.id === c1.id)!;
+    expect(c1State.successfulRequestsInCycle).toBe(15);
+    expect(c1State.cooldownUntil).toBeUndefined();
+    expect(c1State.status).toBe("available");
 
     // C. Global account/model 429 -> pause whole queue, do NOT rotate
     const sGlobal = await seedStory(1);
@@ -342,6 +348,93 @@ describe("Gemini API projects manager, global rate limiter, and persistent TTS q
     expect(rGlobal.state.status).toBe("paused");
     expect(rGlobal.state.pauseCode).toBe("account_or_model_limit");
     expect(sGlobal.p.ttsCalls.map((c) => c.secretName)).toEqual([g1.secretName]);
+  });
+
+  it("25: adaptive cooldown escalates 15->30->60->120->240 min, honors Retry-After, auto-recovers without dummy calls, resets on success, and migrates legacy 24h cap state", async () => {
+    const { p, repo, proj, analysis, manifest } = await seedStory(2);
+    const p1 = await addGeminiProject(p.secrets, p.settings, { name: "Adaptive P1", apiKey: "AIzaSyAdapOne1111111111111111" });
+    const p2 = await addGeminiProject(p.secrets, p.settings, { name: "Adaptive P2", apiKey: "AIzaSyAdapTwo2222222222222222" });
+    saveRateLimitConfig(p.settings, { maxRequestsPerMinute: 60, minIntervalSec: 0 });
+
+    // Verify full progressive schedule: 15 -> 30 -> 60 -> 120 -> 240 -> 240 (capped)
+    const clock = makeVirtualClock();
+    const expectedMin = [...ADAPTIVE_QUOTA_COOLDOWN_MINUTES, 240];
+    for (let i = 0; i < expectedMin.length; i++) {
+      const cd = putProjectOnCooldown(p.settings, p1.id, clock.nowMs(), "Daily quota exceeded");
+      expect(cd.cooldownSec).toBe(expectedMin[i]! * 60);
+      expect(cd.consecutiveQuotaHits).toBe(i + 1);
+      // Advance clock past cooldown and release expired cooldown -> consecutiveQuotaHits preserved until a real success
+      clock.advance(cd.cooldownSec * 1000 + 1000);
+      const released = releaseExpiredCooldowns(p.settings, clock.nowMs());
+      const p1Rel = released.find((x) => x.id === p1.id)!;
+      expect(p1Rel.status).toBe("available");
+      expect(p1Rel.cooldownUntil).toBeUndefined();
+      expect(p1Rel.consecutiveQuotaHits).toBe(i + 1);
+    }
+
+    // Retry-After from Google overrides default schedule
+    const retryAfterCd = putProjectOnCooldown(p.settings, p1.id, clock.nowMs(), "Quota", 420);
+    expect(retryAfterCd.cooldownSec).toBe(420);
+    clock.advance(421 * 1000);
+
+    // Real TTS request on recovered P1 succeeds (0 dummy checkKey calls!) and resets consecutiveQuotaHits to 0
+    let checkKeyCalls = 0;
+    const origCheck = p.tts.checkKey?.bind(p.tts);
+    p.tts = {
+      ...p.tts,
+      async checkKey(secretName, model) {
+        checkKeyCalls += 1;
+        return origCheck ? origCheck(secretName, model) : `models/${model ?? "gemini-3.8-flash-tts"}`;
+      },
+    };
+
+    // Line 1: P1 succeeds -> resets consecutiveQuotaHits=0; Line 2: P1 hits project_quota -> starts fresh at 15 min & switches to P2
+    p.ttsAnswers.push(
+      fakeWav(),
+      new TtsError("quota", "Per-project quota", 429, undefined, "project_quota"),
+      fakeWav(),
+    );
+    const res = await runAudioQueue({
+      dir: proj.dir,
+      analysis,
+      manifest,
+      repo,
+      fs: nodeFs,
+      settings: p.settings,
+      secrets: p.secrets,
+      transport: p.tts,
+      mode: "all",
+      nowMs: clock.nowMs,
+      sleep: clock.sleep,
+    });
+    expect(res.state.status).toBe("completed");
+    expect(checkKeyCalls).toBe(0);
+    expect(p.ttsCalls.map((c) => c.secretName)).toEqual([p1.secretName, p1.secretName, p2.secretName]);
+    const p1Final = loadGeminiProjects(p.settings).find((x) => x.id === p1.id)!;
+    // Because Line 1 succeeded, hit streak reset to 0 before Line 2 failed -> back to hit #1 (15 min)!
+    expect(p1Final.consecutiveQuotaHits).toBe(1);
+    expect(p1Final.cooldownUntil).toBe(new Date(clock.nowMs() + 15 * 60 * 1000).toISOString());
+
+    // Safe migration of legacy artificial 10-req / 24h cap saved in old settings (status=quota_exhausted, cooldownUntil set, no lastError, no consecutiveQuotaHits)
+    const legacySaved = [
+      {
+        id: "old_cap_proj",
+        name: "Old Cap Project",
+        secretName: "gemini_api_key_old",
+        maskedKey: "AIza…9999",
+        enabled: true,
+        status: "quota_exhausted",
+        successfulRequestsInCycle: 10,
+        cooldownUntil: "2026-12-20T00:00:00Z",
+        createdAt: "2026-12-10T00:00:00Z",
+      },
+    ];
+    p.settings.set(GEMINI_PROJECTS_SETTINGS_KEY, JSON.stringify(legacySaved));
+    const migrated = loadGeminiProjects(p.settings);
+    expect(migrated[0]?.status).toBe("available");
+    expect(migrated[0]?.cooldownUntil).toBeUndefined();
+    expect(migrated[0]?.consecutiveQuotaHits).toBe(0);
+    expect(migrated[0]?.successfulRequestsInCycle).toBe(10);
   });
 
   it("12-13 & 15: respects Retry-After, applies exponential backoff on 5xx, and never retries infinitely or on 400", async () => {

@@ -5,6 +5,7 @@ import { scriptExtension } from "./textImport";
 import type { Analysis } from "./analysis/types";
 import type { AudioManifest } from "./audio/types";
 import type { AudioQueueState } from "./audio/queue";
+import type { BackgroundManifest } from "./backgrounds/types";
 import type { StoryBibleState } from "./generator/types";
 import {
   AppError,
@@ -27,6 +28,8 @@ const BIBLE_FILE = "script/story-bible.json";
 const AUDIO_MANIFEST_FILE = "audio/manifest.json";
 const AUDIO_QUEUE_FILE = "audio/queue.json";
 const AUDIO_LINES_DIR = "audio/lines";
+const BACKGROUNDS_DIR = "backgrounds";
+const BACKGROUNDS_MANIFEST_FILE = "backgrounds/manifest.json";
 /** Folders created for every project. Later stages fill them; creating them now fixes the layout. */
 const SUBDIRS = [
   "script",
@@ -121,6 +124,12 @@ function isAudioQueueState(x: unknown): x is AudioQueueState {
     Array.isArray(o.pendingLineIds) &&
     typeof o.status === "string"
   );
+}
+
+function isBackgroundManifest(x: unknown): x is BackgroundManifest {
+  if (typeof x !== "object" || x === null) return false;
+  const o = x as Record<string, unknown>;
+  return o.version === 1 && typeof o.locations === "object" && o.locations !== null && typeof o.updatedAt === "string";
 }
 
 export class ProjectRepository {
@@ -394,6 +403,52 @@ export class ProjectRepository {
       if (await this.fs.exists(abs)) await this.fs.copy(abs, `${abs}.bak`);
       manifest.updatedAt = this.iso();
       await writeBytesAtomic(this.fs, abs, new TextEncoder().encode(JSON.stringify(manifest, null, 2)));
+    });
+  }
+
+  // ---------- scene background images & manifest ----------
+
+  saveBackgroundManifest(dir: string, manifest: BackgroundManifest): Promise<void> {
+    return this.enqueue(dir, async () => {
+      await this.fs.mkdirp(join(dir, BACKGROUNDS_DIR));
+      const abs = join(dir, BACKGROUNDS_MANIFEST_FILE);
+      if (await this.fs.exists(abs)) await this.fs.copy(abs, `${abs}.bak`);
+      const next: BackgroundManifest = { ...manifest, updatedAt: this.iso() };
+      await writeBytesAtomic(this.fs, abs, new TextEncoder().encode(JSON.stringify(next, null, 2)));
+    });
+  }
+
+  async loadBackgroundManifest(dir: string): Promise<BackgroundManifest | null> {
+    const abs = join(dir, BACKGROUNDS_MANIFEST_FILE);
+    for (const path of [abs, `${abs}.bak`]) {
+      if (!(await this.fs.exists(path))) continue;
+      try {
+        const parsed: unknown = JSON.parse(await readText(this.fs, path));
+        if (isBackgroundManifest(parsed)) return parsed;
+      } catch {
+        /* try the backup */
+      }
+    }
+    return null;
+  }
+
+  /** Atomically writes a background image into `backgrounds/` and updates `backgrounds/manifest.json`. */
+  saveBackgroundImage(
+    dir: string,
+    relativeImagePath: string,
+    imageBytes: Uint8Array,
+    manifest: BackgroundManifest,
+  ): Promise<void> {
+    return this.enqueue(dir, async () => {
+      await this.fs.mkdirp(join(dir, BACKGROUNDS_DIR));
+      const imgAbs = join(dir, relativeImagePath);
+      if (!(await this.fs.exists(imgAbs))) {
+        await writeBytesAtomic(this.fs, imgAbs, imageBytes);
+      }
+      const abs = join(dir, BACKGROUNDS_MANIFEST_FILE);
+      if (await this.fs.exists(abs)) await this.fs.copy(abs, `${abs}.bak`);
+      const next: BackgroundManifest = { ...manifest, updatedAt: this.iso() };
+      await writeBytesAtomic(this.fs, abs, new TextEncoder().encode(JSON.stringify(next, null, 2)));
     });
   }
 
