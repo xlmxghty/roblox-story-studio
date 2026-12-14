@@ -58,6 +58,8 @@ export interface SynthesizeLineOptions {
   repo: ProjectRepository;
   fs: FileSystem;
   transport: TtsTransport;
+  /** Optional Keychain secret name for Gemini TTS (defaults to legacy `"gemini_api_key"`). */
+  secretName?: string;
   /** Optional local Piper transport; required only for characters configured with engine === "piper". */
   piper?: PiperTransport;
   /** When true, bypasses the SHA-256 cache and re-synthesizes only this line. */
@@ -144,6 +146,7 @@ export async function synthesizeLine(opts: SynthesizeLineOptions): Promise<Synth
       voice: voice.voiceName.trim(),
       style: style || undefined,
       sampleRate,
+      secretName: opts.secretName,
     });
     entryModel = model;
     entryVoiceName = voice.voiceName.trim();

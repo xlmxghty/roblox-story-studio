@@ -4,13 +4,15 @@ import type { PiperTransport, TtsTransport } from "../core/audio/types";
 import type { PickedFile } from "../core/types";
 
 export type PickKind = "script" | "images";
-export type SecretName = "gemini_api_key";
+export type SecretName = "gemini_api_key" | `gemini_api_key_${string}`;
 
-/** Secrets live in the macOS Keychain. The web view can store or delete one but can never read it back. */
+/** Secrets live in the macOS Keychain. The web view can store, delete, check, or mask one but never read it back. */
 export interface Secrets {
   has(name: SecretName): Promise<boolean>;
   set(name: SecretName, value: string): Promise<void>;
   remove(name: SecretName): Promise<void>;
+  /** Optional masked preview (e.g. `AIza…x9fQ`); never exposes the full secret. */
+  mask?(name: SecretName): Promise<string | null>;
 }
 
 /** Non-secret app settings (e.g. the Gemini model name). */
@@ -33,4 +35,6 @@ export interface Platform {
   tts: TtsTransport;
   /** Optional local Piper transport (wired to Rust backend in Stage P2). */
   piper?: PiperTransport;
+  /** Optional custom sleep function (used in tests to avoid real-time waits). */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }

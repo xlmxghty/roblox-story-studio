@@ -1,0 +1,616 @@
+import { describe, expect, it } from "vitest";
+import { AnalysisBuilder } from "../src/core/analysis/builder";
+import { createDefaultAudioManifest } from "../src/core/audio/engine";
+import {
+  addGeminiProject,
+  checkGeminiProject,
+  GEMINI_PROJECTS_SETTINGS_KEY,
+  GlobalGeminiRateLimiter,
+  loadGeminiProjects,
+  migrateLegacyGeminiKey,
+  removeGeminiProject,
+  sanitizeLogText,
+  saveRateLimitConfig,
+  selectAvailableProject,
+  updateGeminiProject,
+} from "../src/core/audio/geminiProjects";
+import { normalizeRecoveredQueue, runAudioQueue, synthesizeGeminiTtsDirect } from "../src/core/audio/queue";
+import { TtsError } from "../src/core/audio/types";
+import { encodePcmToWav } from "../src/core/audio/wav";
+import { join } from "../src/core/fs";
+import { ProjectRepository } from "../src/core/repository";
+import { nodeFs, tempRoot } from "./helpers/nodeFs";
+import { fakePlatform } from "./helpers/platform";
+
+function fakeWav(durationSec = 0.5, sampleRate = 24000): Uint8Array {
+  return encodePcmToWav(new Uint8Array(Math.round(durationSec * sampleRate * 2)), sampleRate, 1, 16);
+}
+
+async function seedStory(lineCount: number, opts?: { includePiperLine?: boolean }) {
+  const root = tempRoot();
+  const p = fakePlatform(root);
+  const repo = new ProjectRepository(nodeFs, root);
+  const proj = await repo.create({
+    name: "QueueStory",
+    language: "ru",
+    format: "16:9",
+    scriptText: "Арина: Привет!",
+    scriptSource: "paste",
+    characters: [],
+  });
+  const b = new AnalysisBuilder("ru");
+  const arina = b.character("Арина");
+  const dmitri = opts?.includePiperLine ? b.character("Дмитрий") : null;
+  b.setLocation("Парк");
+  const lineIds: string[] = [];
+  for (let i = 0; i < lineCount; i++) {
+    const l = b.line({
+      kind: "dialogue",
+      speakerId: arina.id,
+      text: `Реплика номер ${i + 1}`,
+      emotion: "neutral",
+      origin: "ai",
+    });
+    lineIds.push(l.id);
+  }
+  let piperLineId: string | null = null;
+  if (dmitri) {
+    const lp = b.line({
+      kind: "dialogue",
+      speakerId: dmitri.id,
+      text: "Я локальный голос Piper!",
+      emotion: "neutral",
+      origin: "ai",
+    });
+    piperLineId = lp.id;
+  }
+  const analysis = b.build({
+    method: "gemini-generated",
+    scriptSha256: proj.data.script.textSha256,
+    now: "2026-12-14T00:00:00Z",
+  });
+  await repo.saveAnalysis(proj.dir, analysis);
+
+  const manifest = createDefaultAudioManifest(() => "2026-12-14T00:00:00Z");
+  manifest.characterVoices[arina.id] = { engine: "gemini", voiceName: "Aoede", stylePrompt: "", pace: "normal" };
+  if (dmitri) {
+    manifest.characterVoices[dmitri.id] = {
+      engine: "piper",
+      voiceName: "",
+      stylePrompt: "",
+      piperModelId: "ru_RU-dmitri-medium",
+      piperSpeed: 1.0,
+    };
+  }
+  await repo.saveAudioManifest(proj.dir, manifest);
+  return { p, repo, proj, analysis, manifest, lineIds, piperLineId };
+}
+
+function makeVirtualClock(startMs = Date.parse("2026-12-14T10:00:00Z")) {
+  let current = startMs;
+  const sleeps: number[] = [];
+  return {
+    nowMs: () => current,
+    advance: (ms: number) => {
+      current += ms;
+    },
+    sleeps,
+    sleep: async (ms: number) => {
+      sleeps.push(ms);
+      current += ms;
+    },
+  };
+}
+
+describe("Gemini API projects manager, global rate limiter, and persistent TTS queue", () => {
+  it("1-4: adds multiple projects, stores secrets only in Keychain, migrates legacy key, and selects available projects", async () => {
+    const p = fakePlatform(tempRoot());
+    const legacyRaw = "AIzaSyLegacySecretKey1234567890";
+    await p.secrets.set("gemini_api_key", legacyRaw);
+
+    // 3. Migrate legacy key without re-entry
+    const migrated = await migrateLegacyGeminiKey(p.secrets, p.settings);
+    expect(migrated).toHaveLength(1);
+    expect(migrated[0]?.secretName).toBe("gemini_api_key");
+    expect(migrated[0]?.maskedKey).toBe("AIza…7890");
+    // Legacy key remains untouched in Keychain for Story Generation
+    expect(await p.secrets.has("gemini_api_key")).toBe(true);
+
+    // 1 & 2. Add two more projects; raw keys must NEVER appear in settings JSON
+    const key2 = "AIzaSySecondProjectKey9876543210";
+    const key3 = "AIzaSyThirdProjectKey1122334455";
+    const p2 = await addGeminiProject(p.secrets, p.settings, { name: "Project 2", apiKey: key2 });
+    const p3 = await addGeminiProject(p.secrets, p.settings, { name: "Project 3", apiKey: key3 });
+
+    const rawSettings = p.settings.get(GEMINI_PROJECTS_SETTINGS_KEY) ?? "";
+    expect(rawSettings).not.toContain(legacyRaw);
+    expect(rawSettings).not.toContain(key2);
+    expect(rawSettings).not.toContain(key3);
+    expect(p.secretStore.get(p2.secretName)).toBe(key2);
+    expect(p.secretStore.get(p3.secretName)).toBe(key3);
+
+    // Check Project 2 -> becomes verified "available" and preferred over unchecked projects
+    const check = await checkGeminiProject(p.tts, p.settings, p2.id);
+    expect(check.ok).toBe(true);
+    expect(check.project.status).toBe("available");
+
+    const list = loadGeminiProjects(p.settings);
+    const chosen = selectAvailableProject(list, Date.now());
+    expect(chosen?.id).toBe(p2.id);
+
+    // Disable Project 2 -> selects another enabled project
+    updateGeminiProject(p.settings, p2.id, { enabled: false });
+    const afterDisable = selectAvailableProject(loadGeminiProjects(p.settings), Date.now());
+    expect(afterDisable?.id).not.toBe(p2.id);
+
+    // Remove Project 3 -> removes Keychain secret as well
+    await removeGeminiProject(p.secrets, p.settings, p3.id);
+    expect(await p.secrets.has(p3.secretName)).toBe(false);
+  });
+
+  it("5-7: runs sequentially, enforces global 20s interval & 3 rpm across restarts, and respects custom rate settings", async () => {
+    const { p, repo, proj, analysis, manifest } = await seedStory(4);
+    await addGeminiProject(p.secrets, p.settings, { name: "P1", apiKey: "AIzaSyKeyOne11111111111111111" });
+    await addGeminiProject(p.secrets, p.settings, { name: "P2", apiKey: "AIzaSyKeyTwo22222222222222222" });
+
+    for (let i = 0; i < 4; i++) p.ttsAnswers.push(fakeWav());
+    const clock = makeVirtualClock();
+    const requestTimes: number[] = [];
+    const origSynth = p.tts.synthesize.bind(p.tts);
+    p.tts = {
+      ...p.tts,
+      async synthesize(req) {
+        requestTimes.push(clock.nowMs());
+        return origSynth(req);
+      },
+    };
+
+    const res = await runAudioQueue({
+      dir: proj.dir,
+      analysis,
+      manifest,
+      repo,
+      fs: nodeFs,
+      settings: p.settings,
+      secrets: p.secrets,
+      transport: p.tts,
+      mode: "all",
+      nowMs: clock.nowMs,
+      sleep: clock.sleep,
+    });
+
+    expect(res.state.status).toBe("completed");
+    expect(requestTimes).toHaveLength(4);
+    // Strict >= 20s between every consecutive Gemini TTS request
+    for (let i = 1; i < requestTimes.length; i++) {
+      expect(requestTimes[i]! - requestTimes[i - 1]!).toBeGreaterThanOrEqual(20_000);
+    }
+
+    // Persisted rate limiter survives app restart (new instance cannot bypass 20s / 3 rpm limit)
+    const freshLimiterAfterRestart = new GlobalGeminiRateLimiter(p.settings);
+    const nextAllowed = freshLimiterAfterRestart.getNextAllowedAtMs(clock.nowMs());
+    expect(nextAllowed - clock.nowMs()).toBeGreaterThanOrEqual(20_000);
+
+    // Custom rate limit config (e.g. 6 rpm / 10s interval)
+    const updatedCfg = saveRateLimitConfig(p.settings, { maxRequestsPerMinute: 6, minIntervalSec: 10 });
+    expect(updatedCfg.maxRequestsPerMinute).toBe(6);
+    expect(updatedCfg.minIntervalSec).toBe(10);
+  });
+
+  it("8-9 & 14: switches project on HTTP 401 and local HTTP 403, but pauses whole queue on global/billing HTTP 403", async () => {
+    const { p, repo, proj, analysis, manifest } = await seedStory(1);
+    const p1 = await addGeminiProject(p.secrets, p.settings, { name: "P1", apiKey: "AIzaSyBadKey11111111111111111" });
+    const p2 = await addGeminiProject(p.secrets, p.settings, { name: "P2", apiKey: "AIzaSyLocal403Key222222222222" });
+    const p3 = await addGeminiProject(p.secrets, p.settings, { name: "P3", apiKey: "AIzaSyGoodKey3333333333333333" });
+
+    // P1 -> HTTP 401 (project_auth), P2 -> HTTP 403 local key error (project_auth), P3 -> succeeds
+    p.ttsAnswers.push(
+      new TtsError("auth", "Invalid API key", 401, undefined, "project_auth"),
+      new TtsError("auth", "API_KEY_INVALID", 403, undefined, "project_auth"),
+      fakeWav(),
+    );
+    const clock = makeVirtualClock();
+    const res = await runAudioQueue({
+      dir: proj.dir,
+      analysis,
+      manifest,
+      repo,
+      fs: nodeFs,
+      settings: p.settings,
+      secrets: p.secrets,
+      transport: p.tts,
+      mode: "all",
+      nowMs: clock.nowMs,
+      sleep: clock.sleep,
+    });
+    expect(res.state.status).toBe("completed");
+    expect(p.ttsCalls.map((c) => c.secretName)).toEqual([p1.secretName, p2.secretName, p3.secretName]);
+
+    // Now test global HTTP 403 (billing/region/account_or_model) -> must pause queue and NOT rotate to another project
+    const s2 = await seedStory(1);
+    const g1 = await addGeminiProject(s2.p.secrets, s2.p.settings, { name: "G1", apiKey: "AIzaSyGlobal11111111111111111" });
+    await addGeminiProject(s2.p.secrets, s2.p.settings, { name: "G2", apiKey: "AIzaSyGlobal22222222222222222" });
+    s2.p.ttsAnswers.push(new TtsError("auth", "User location is not supported", 403, undefined, "account_or_model"), fakeWav());
+    const clock2 = makeVirtualClock();
+    const res2 = await runAudioQueue({
+      dir: s2.proj.dir,
+      analysis: s2.analysis,
+      manifest: s2.manifest,
+      repo: s2.repo,
+      fs: nodeFs,
+      settings: s2.p.settings,
+      secrets: s2.p.secrets,
+      transport: s2.p.tts,
+      mode: "all",
+      nowMs: clock2.nowMs,
+      sleep: clock2.sleep,
+    });
+    expect(res2.state.status).toBe("paused");
+    expect(res2.state.pauseCode).toBe("account_or_model_limit");
+    // Only G1 was attempted; did NOT try to bypass via G2!
+    expect(s2.p.ttsCalls.map((c) => c.secretName)).toEqual([g1.secretName]);
+  });
+
+  it("10-11 & 14: rotates on confirmed project quota 429 & 10-req cap (24h cooldown), shares quota across same googleProjectId, pauses on global 429", async () => {
+    // A. Confirmed per-project quota 429 -> 24h cooldown on P1 (and its sibling key in same Google Project), switches to P2
+    const s1 = await seedStory(1);
+    const p1a = await addGeminiProject(s1.p.secrets, s1.p.settings, {
+      name: "P1 Key A",
+      googleProjectId: "gcp-proj-alpha",
+      apiKey: "AIzaSyAlphaA11111111111111111",
+    });
+    const p1b = await addGeminiProject(s1.p.secrets, s1.p.settings, {
+      name: "P1 Key B",
+      googleProjectId: "gcp-proj-alpha",
+      apiKey: "AIzaSyAlphaB22222222222222222",
+    });
+    const p2 = await addGeminiProject(s1.p.secrets, s1.p.settings, {
+      name: "P2",
+      googleProjectId: "gcp-proj-beta",
+      apiKey: "AIzaSyBetaKey3333333333333333",
+    });
+
+    s1.p.ttsAnswers.push(
+      new TtsError("quota", "Per-project daily quota exhausted", 429, undefined, "project_quota"),
+      fakeWav(),
+    );
+    const clock1 = makeVirtualClock();
+    const r1 = await runAudioQueue({
+      dir: s1.proj.dir,
+      analysis: s1.analysis,
+      manifest: s1.manifest,
+      repo: s1.repo,
+      fs: nodeFs,
+      settings: s1.p.settings,
+      secrets: s1.p.secrets,
+      transport: s1.p.tts,
+      mode: "all",
+      nowMs: clock1.nowMs,
+      sleep: clock1.sleep,
+    });
+    expect(r1.state.status).toBe("completed");
+    // Must skip p1b (same Google Project as p1a!) and rotate directly to p2
+    expect(s1.p.ttsCalls.map((c) => c.secretName)).toEqual([p1a.secretName, p2.secretName]);
+    const afterP1b = loadGeminiProjects(s1.p.settings).find((x) => x.id === p1b.id)!;
+    expect(afterP1b.cooldownUntil).toBeTruthy();
+
+    // B. Conservative 10-request cycle cap -> automatic 24h cooldown and rotation to next project
+    const sCap = await seedStory(11);
+    const c1 = await addGeminiProject(sCap.p.secrets, sCap.p.settings, { name: "Cap1", apiKey: "AIzaSyCapOne11111111111111111" });
+    const c2 = await addGeminiProject(sCap.p.secrets, sCap.p.settings, { name: "Cap2", apiKey: "AIzaSyCapTwo22222222222222222" });
+    for (let i = 0; i < 11; i++) sCap.p.ttsAnswers.push(fakeWav());
+    const clockCap = makeVirtualClock();
+    const rCap = await runAudioQueue({
+      dir: sCap.proj.dir,
+      analysis: sCap.analysis,
+      manifest: sCap.manifest,
+      repo: sCap.repo,
+      fs: nodeFs,
+      settings: sCap.p.settings,
+      secrets: sCap.p.secrets,
+      transport: sCap.p.tts,
+      mode: "all",
+      nowMs: clockCap.nowMs,
+      sleep: clockCap.sleep,
+    });
+    expect(rCap.state.status).toBe("completed");
+    expect(sCap.p.ttsCalls.slice(0, 10).every((c) => c.secretName === c1.secretName)).toBe(true);
+    expect(sCap.p.ttsCalls[10]?.secretName).toBe(c2.secretName);
+    const c1State = loadGeminiProjects(sCap.p.settings).find((x) => x.id === c1.id)!;
+    expect(c1State.successfulRequestsInCycle).toBe(10);
+    expect(c1State.cooldownUntil).toBeTruthy();
+
+    // C. Global account/model 429 -> pause whole queue, do NOT rotate
+    const sGlobal = await seedStory(1);
+    const g1 = await addGeminiProject(sGlobal.p.secrets, sGlobal.p.settings, { name: "G1", apiKey: "AIzaSyG1111111111111111111111" });
+    await addGeminiProject(sGlobal.p.secrets, sGlobal.p.settings, { name: "G2", apiKey: "AIzaSyG2222222222222222222222" });
+    sGlobal.p.ttsAnswers.push(new TtsError("quota", "Account quota exhausted", 429, 120, "account_or_model"), fakeWav());
+    const clockG = makeVirtualClock();
+    const rGlobal = await runAudioQueue({
+      dir: sGlobal.proj.dir,
+      analysis: sGlobal.analysis,
+      manifest: sGlobal.manifest,
+      repo: sGlobal.repo,
+      fs: nodeFs,
+      settings: sGlobal.p.settings,
+      secrets: sGlobal.p.secrets,
+      transport: sGlobal.p.tts,
+      mode: "all",
+      nowMs: clockG.nowMs,
+      sleep: clockG.sleep,
+    });
+    expect(rGlobal.state.status).toBe("paused");
+    expect(rGlobal.state.pauseCode).toBe("account_or_model_limit");
+    expect(sGlobal.p.ttsCalls.map((c) => c.secretName)).toEqual([g1.secretName]);
+  });
+
+  it("12-13 & 15: respects Retry-After, applies exponential backoff on 5xx, and never retries infinitely or on 400", async () => {
+    const { p, repo, proj, analysis, manifest } = await seedStory(2);
+    await addGeminiProject(p.secrets, p.settings, { name: "P1", apiKey: "AIzaSyRetryKey111111111111111" });
+    saveRateLimitConfig(p.settings, { maxRequestsPerMinute: 60, minIntervalSec: 0 });
+
+    // Line 1: 429 rate_limit with Retry-After=35s -> 503 server -> succeeds
+    // Line 2: 400 bad_request -> must NOT retry
+    p.ttsAnswers.push(
+      new TtsError("quota", "RPM limit", 429, 35, "rate_limit"),
+      new TtsError("server", "Service unavailable", 503, undefined, "transient"),
+      fakeWav(),
+      new TtsError("bad_request", "Invalid SSML", 400, undefined, "bad_request"),
+    );
+
+    const clock = makeVirtualClock();
+    const res = await runAudioQueue({
+      dir: proj.dir,
+      analysis,
+      manifest,
+      repo,
+      fs: nodeFs,
+      settings: p.settings,
+      secrets: p.secrets,
+      transport: p.tts,
+      mode: "all",
+      maxTransientRetries: 3,
+      baseBackoffSec: 5,
+      nowMs: clock.nowMs,
+      sleep: clock.sleep,
+    });
+
+    expect(res.state.status).toBe("completed");
+    expect(clock.sleeps[0]).toBe(35_000); // Honored Retry-After=35s
+    expect(clock.sleeps[1]).toBe(10_000); // Exponential backoff 5 * 2^(2-1) = 10s
+    expect(p.ttsCalls).toHaveLength(4); // 3 attempts for line 1 + 1 (no retry) for line 2
+
+    // Persistent 503 stops after maxTransientRetries (no infinite loop)
+    const sInf = await seedStory(1);
+    await addGeminiProject(sInf.p.secrets, sInf.p.settings, { name: "P1", apiKey: "AIzaSyInfKey11111111111111111" });
+    saveRateLimitConfig(sInf.p.settings, { maxRequestsPerMinute: 60, minIntervalSec: 0 });
+    for (let i = 0; i < 10; i++) {
+      sInf.p.ttsAnswers.push(new TtsError("server", "503 down", 503, undefined, "transient"));
+    }
+    const clockInf = makeVirtualClock();
+    const rInf = await runAudioQueue({
+      dir: sInf.proj.dir,
+      analysis: sInf.analysis,
+      manifest: sInf.manifest,
+      repo: sInf.repo,
+      fs: nodeFs,
+      settings: sInf.p.settings,
+      secrets: sInf.p.secrets,
+      transport: sInf.p.tts,
+      mode: "all",
+      maxTransientRetries: 2,
+      nowMs: clockInf.nowMs,
+      sleep: clockInf.sleep,
+    });
+    expect(rInf.state.status).toBe("paused");
+    expect(rInf.state.pauseCode).toBe("transient_exhausted");
+    expect(sInf.p.ttsCalls).toHaveLength(3); // initial + 2 retries
+  });
+
+  it("16-21: persists progress, resumes after restart without re-voicing fresh WAVs, honors both modes, and never leaks keys", async () => {
+    const { p, repo, proj, analysis, manifest, lineIds } = await seedStory(3);
+    const rawKey = "AIzaSySuperSecretLeakTest99999";
+    await addGeminiProject(p.secrets, p.settings, { name: "Main", apiKey: rawKey });
+    saveRateLimitConfig(p.settings, { maxRequestsPerMinute: 60, minIntervalSec: 0 });
+
+    // Pause right after line 1 completes (simulates pause or crash)
+    let pauseNow = false;
+    p.ttsAnswers.push(fakeWav(), fakeWav(), fakeWav());
+    const clock = makeVirtualClock();
+    const r1 = await runAudioQueue({
+      dir: proj.dir,
+      analysis,
+      manifest,
+      repo,
+      fs: nodeFs,
+      settings: p.settings,
+      secrets: p.secrets,
+      transport: p.tts,
+      mode: "all",
+      control: { isPaused: () => pauseNow, isStopped: () => false },
+      nowMs: clock.nowMs,
+      sleep: clock.sleep,
+      onUpdate: (st) => {
+        if (st.completedLineIds.length === 1) pauseNow = true;
+      },
+    });
+    expect(r1.state.status).toBe("paused");
+    expect(r1.state.completedLineIds).toEqual([lineIds[0]]);
+    expect(r1.state.pendingLineIds).toEqual([lineIds[1], lineIds[2]]);
+    expect(await nodeFs.exists(join(proj.dir, `audio/lines/${lineIds[0]}.wav`))).toBe(true);
+
+    // Verify queue.json has NO raw API key
+    const queueJsonRaw = new TextDecoder().decode(await nodeFs.readBytes(join(proj.dir, "audio/queue.json")));
+    expect(queueJsonRaw).not.toContain(rawKey);
+    expect(sanitizeLogText(`Error with ${rawKey}`)).not.toContain(rawKey);
+
+    // Simulate app restart: load queue.json, normalize interrupted state, and resume
+    const loadedQueue = await repo.loadAudioQueue(proj.dir);
+    expect(loadedQueue).not.toBeNull();
+    const recovered = normalizeRecoveredQueue(
+      { ...loadedQueue!, status: "running", pauseCode: undefined },
+      "2026-12-14T11:00:00Z",
+    );
+    expect(recovered.status).toBe("paused");
+    expect(recovered.pauseCode).toBe("interrupted");
+
+    const r2 = await runAudioQueue({
+      dir: proj.dir,
+      analysis,
+      manifest: r1.manifest,
+      repo,
+      fs: nodeFs,
+      settings: p.settings,
+      secrets: p.secrets,
+      transport: p.tts,
+      resumeState: recovered,
+      nowMs: clock.nowMs,
+      sleep: clock.sleep,
+    });
+    expect(r2.state.status).toBe("completed");
+    // Total calls across run + resume = exactly 3 (line 1 was NOT re-generated!)
+    expect(p.ttsCalls).toHaveLength(3);
+
+    // Running "missing_or_stale" when all 3 WAVs are fresh makes 0 new API calls
+    const rFresh = await runAudioQueue({
+      dir: proj.dir,
+      analysis,
+      manifest: r2.manifest,
+      repo,
+      fs: nodeFs,
+      settings: p.settings,
+      secrets: p.secrets,
+      transport: p.tts,
+      mode: "missing_or_stale",
+      nowMs: clock.nowMs,
+      sleep: clock.sleep,
+    });
+    expect(rFresh.state.status).toBe("completed");
+    expect(rFresh.state.lineIds).toHaveLength(0);
+    expect(p.ttsCalls).toHaveLength(3);
+  });
+
+  it("22: local Piper lines run independently without any Gemini keys and without Gemini rate-limit waits", async () => {
+    const { p, repo, proj, analysis, manifest, piperLineId } = await seedStory(0, { includePiperLine: true });
+    // Intentionally NO Gemini API keys at all!
+    await p.piper!.installEngine();
+    await p.piper!.downloadModel("ru_RU-dmitri-medium");
+    p.piperAnswers.push(fakeWav(1.0, 22050));
+
+    const clock = makeVirtualClock();
+    const res = await runAudioQueue({
+      dir: proj.dir,
+      analysis,
+      manifest,
+      repo,
+      fs: nodeFs,
+      settings: p.settings,
+      secrets: p.secrets,
+      transport: p.tts,
+      piper: p.piper,
+      mode: "missing_or_stale",
+      nowMs: clock.nowMs,
+      sleep: clock.sleep,
+    });
+    expect(res.state.status).toBe("completed");
+    expect(res.state.completedLineIds).toEqual([piperLineId]);
+    expect(p.piperCalls).toHaveLength(1);
+    expect(p.ttsCalls).toHaveLength(0);
+    expect(clock.sleeps).toHaveLength(0);
+  });
+
+  it("23: managed preview (synthesizeGeminiTtsDirect) uses project manager, enforces GlobalGeminiRateLimiter, counts requests, and follows rotation rules", async () => {
+    const p = fakePlatform(tempRoot());
+    // Intentionally NO legacy `gemini_api_key` — only dedicated TTS projects.
+    const p1 = await addGeminiProject(p.secrets, p.settings, { name: "Preview P1", apiKey: "AIzaSyPrevOne1111111111111111" });
+    const p2 = await addGeminiProject(p.secrets, p.settings, { name: "Preview P2", apiKey: "AIzaSyPrevTwo2222222222222222" });
+
+    // First preview: P1 fails with HTTP 401 -> switches to P2 -> succeeds
+    // Second preview: must wait 20s due to GlobalGeminiRateLimiter and increments P2 cycle count to 2
+    p.ttsAnswers.push(
+      new TtsError("auth", "Invalid API key", 401, undefined, "project_auth"),
+      fakeWav(),
+      fakeWav(),
+    );
+    const clock = makeVirtualClock();
+    const r1 = await synthesizeGeminiTtsDirect({
+      settings: p.settings,
+      secrets: p.secrets,
+      transport: p.tts,
+      model: "gemini-3.8-flash-tts",
+      text: "Пример 1",
+      voice: "Aoede",
+      sampleRate: 24000,
+      nowMs: clock.nowMs,
+      sleep: clock.sleep,
+    });
+    expect(r1.project.id).toBe(p2.id);
+    expect(p.ttsCalls.map((c) => c.secretName)).toEqual([p1.secretName, p2.secretName]);
+    // 2nd attempt after P1 401 already respected 20s global rate limiter
+    expect(clock.sleeps[0]).toBeGreaterThanOrEqual(20_000);
+
+    const r2 = await synthesizeGeminiTtsDirect({
+      settings: p.settings,
+      secrets: p.secrets,
+      transport: p.tts,
+      model: "gemini-3.8-flash-tts",
+      text: "Пример 2",
+      voice: "Aoede",
+      sampleRate: 24000,
+      nowMs: clock.nowMs,
+      sleep: clock.sleep,
+    });
+    expect(r2.project.id).toBe(p2.id);
+    expect(clock.sleeps[1]).toBeGreaterThanOrEqual(20_000);
+    const p2After = loadGeminiProjects(p.settings).find((x) => x.id === p2.id)!;
+    expect(p2After.successfulRequestsInCycle).toBe(2);
+
+    // Global 403 account_or_model must NOT rotate to a third project
+    const p3 = await addGeminiProject(p.secrets, p.settings, { name: "Preview P3", apiKey: "AIzaSyPrevThree33333333333333" });
+    p.ttsAnswers.push(new TtsError("auth", "Region not supported", 403, undefined, "account_or_model"), fakeWav());
+    await expect(
+      synthesizeGeminiTtsDirect({
+        settings: p.settings,
+        secrets: p.secrets,
+        transport: p.tts,
+        model: "gemini-3.8-flash-tts",
+        text: "Пример 3",
+        voice: "Aoede",
+        sampleRate: 24000,
+        nowMs: clock.nowMs,
+        sleep: clock.sleep,
+      }),
+    ).rejects.toMatchObject({ code: "auth", errorScope: "account_or_model" });
+    expect(p.ttsCalls.some((c) => c.secretName === p3.secretName)).toBe(false);
+  });
+
+  it("24: removing legacy_default detaches it from TTS projects WITHOUT deleting gemini_api_key from Keychain, while new projects still delete their secrets", async () => {
+    const p = fakePlatform(tempRoot());
+    const legacyKey = "AIzaSyLegacyStoryGenKey123456";
+    const newKey = "AIzaSyDedicatedTtsKey98765432";
+    await p.secrets.set("gemini_api_key", legacyKey);
+
+    const migrated = await migrateLegacyGeminiKey(p.secrets, p.settings);
+    expect(migrated).toHaveLength(1);
+    const legacyProj = migrated[0]!;
+    expect(legacyProj.id).toBe("legacy_default");
+
+    const extraProj = await addGeminiProject(p.secrets, p.settings, { name: "TTS Project", apiKey: newKey });
+
+    // Remove legacy_default -> removed from TTS projects, but `gemini_api_key` stays in Keychain for Story Generation!
+    await removeGeminiProject(p.secrets, p.settings, legacyProj.id);
+    expect(loadGeminiProjects(p.settings).map((x) => x.id)).toEqual([extraProj.id]);
+    expect(await p.secrets.has("gemini_api_key")).toBe(true);
+    expect(p.secretStore.get("gemini_api_key")).toBe(legacyKey);
+
+    // Removing the dedicated TTS project physically deletes its own Keychain secret
+    await removeGeminiProject(p.secrets, p.settings, extraProj.id);
+    expect(await p.secrets.has(extraProj.secretName)).toBe(false);
+    expect(loadGeminiProjects(p.settings)).toHaveLength(0);
+
+    // Subsequent migration check does NOT resurrect dismissed legacy_default, while legacy key remains intact
+    const afterReopen = await migrateLegacyGeminiKey(p.secrets, p.settings);
+    expect(afterReopen).toHaveLength(0);
+    expect(await p.secrets.has("gemini_api_key")).toBe(true);
+  });
+});

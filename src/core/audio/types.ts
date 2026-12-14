@@ -71,17 +71,29 @@ export interface AudioManifest {
   updatedAt: string;
 }
 
+export type TtsErrorScope =
+  | "project_auth"
+  | "project_quota"
+  | "account_or_model"
+  | "rate_limit"
+  | "transient"
+  | "bad_request";
+
 export interface TtsRequest {
   model: string;
   text: string;
   voice: string;
   style?: string;
   sampleRate?: number;
+  /** Optional Keychain secret name (defaults to legacy `"gemini_api_key"`). */
+  secretName?: string;
 }
 
 /** Host Gemini TTS transport. Real implementation lives in Rust (`gemini_tts`), fakes in tests. */
 export interface TtsTransport {
   synthesize(req: TtsRequest): Promise<Uint8Array>;
+  /** Optional lightweight check via `GET /v1beta/models/{model}` that validates key & model availability without spending TTS quota. */
+  checkKey?(secretName?: string, model?: string): Promise<string>;
 }
 
 export interface PiperSynthesisRequest {
@@ -164,6 +176,8 @@ export class TtsError extends Error {
     public code: GeminiErrorCode,
     message: string,
     public status?: number,
+    public retryAfterSec?: number,
+    public errorScope?: TtsErrorScope,
   ) {
     super(message);
     this.name = "TtsError";

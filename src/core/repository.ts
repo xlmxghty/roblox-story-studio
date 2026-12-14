@@ -4,6 +4,7 @@ import { assertValidImage } from "./images";
 import { scriptExtension } from "./textImport";
 import type { Analysis } from "./analysis/types";
 import type { AudioManifest } from "./audio/types";
+import type { AudioQueueState } from "./audio/queue";
 import type { StoryBibleState } from "./generator/types";
 import {
   AppError,
@@ -24,6 +25,7 @@ const STORY_FILE = "script/story.txt";
 const ANALYSIS_FILE = "script/analysis.json";
 const BIBLE_FILE = "script/story-bible.json";
 const AUDIO_MANIFEST_FILE = "audio/manifest.json";
+const AUDIO_QUEUE_FILE = "audio/queue.json";
 const AUDIO_LINES_DIR = "audio/lines";
 /** Folders created for every project. Later stages fill them; creating them now fixes the layout. */
 const SUBDIRS = [
@@ -104,6 +106,20 @@ function isAudioManifest(x: unknown): x is AudioManifest {
     o.lines !== null &&
     typeof o.timing === "object" &&
     o.timing !== null
+  );
+}
+
+function isAudioQueueState(x: unknown): x is AudioQueueState {
+  if (typeof x !== "object" || x === null) return false;
+  const o = x as Record<string, unknown>;
+  return (
+    o.version === 1 &&
+    typeof o.queueId === "string" &&
+    (o.mode === "all" || o.mode === "missing_or_stale") &&
+    Array.isArray(o.lineIds) &&
+    Array.isArray(o.completedLineIds) &&
+    Array.isArray(o.pendingLineIds) &&
+    typeof o.status === "string"
   );
 }
 
@@ -337,6 +353,31 @@ export class ProjectRepository {
       try {
         const parsed: unknown = JSON.parse(await readText(this.fs, path));
         if (isAudioManifest(parsed)) return parsed;
+      } catch {
+        /* try the backup */
+      }
+    }
+    return null;
+  }
+
+  /** Atomically persists TTS queue progress (`audio/queue.json`, never contains secrets). */
+  saveAudioQueue(dir: string, queue: AudioQueueState): Promise<void> {
+    return this.enqueue(dir, async () => {
+      await this.fs.mkdirp(join(dir, "audio"));
+      const abs = join(dir, AUDIO_QUEUE_FILE);
+      if (await this.fs.exists(abs)) await this.fs.copy(abs, `${abs}.bak`);
+      const next: AudioQueueState = { ...queue, updatedAt: this.iso() };
+      await writeBytesAtomic(this.fs, abs, new TextEncoder().encode(JSON.stringify(next, null, 2)));
+    });
+  }
+
+  async loadAudioQueue(dir: string): Promise<AudioQueueState | null> {
+    const abs = join(dir, AUDIO_QUEUE_FILE);
+    for (const path of [abs, `${abs}.bak`]) {
+      if (!(await this.fs.exists(path))) continue;
+      try {
+        const parsed: unknown = JSON.parse(await readText(this.fs, path));
+        if (isAudioQueueState(parsed)) return parsed;
       } catch {
         /* try the backup */
       }

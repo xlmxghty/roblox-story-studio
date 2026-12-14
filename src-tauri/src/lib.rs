@@ -17,9 +17,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             secrets::secret_set,
             secrets::secret_has,
+            secrets::secret_mask,
             secrets::secret_delete,
             gemini::gemini_generate,
             tts::gemini_tts,
+            tts::gemini_tts_check_key,
             piper::piper_status,
             piper::piper_install_engine,
             piper::piper_uninstall_engine,

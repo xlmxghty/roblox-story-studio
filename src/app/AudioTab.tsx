@@ -7,15 +7,21 @@ import {
   resolveVoiceEngine,
   type LineAudioStatus,
 } from "../core/audio/cache";
-import { createDefaultAudioManifest, resolveVoiceForLine, synthesizeAll, synthesizeLine } from "../core/audio/engine";
+import { createDefaultAudioManifest, resolveVoiceForLine, synthesizeLine } from "../core/audio/engine";
+import { migrateLegacyGeminiKey, selectAvailableProject } from "../core/audio/geminiProjects";
 import { PIPER_VOICE_CATALOG } from "../core/audio/piperCatalog";
+import {
+  normalizeRecoveredQueue,
+  runAudioQueue,
+  synthesizeGeminiTtsDirect,
+  type AudioQueueState,
+} from "../core/audio/queue";
 import {
   DEFAULT_PIPER_SPEED,
   DEFAULT_TTS_MODEL,
   DEFAULT_TTS_SAMPLE_RATE,
   PRESET_TTS_VOICES,
   PiperError,
-  TtsCancelled,
   type AudioManifest,
   type LineAudioEntry,
   type PiperInstallStatus,
@@ -26,6 +32,7 @@ import {
 import { parseWav } from "../core/audio/wav";
 import { join } from "../core/fs";
 import type { Key } from "../i18n";
+import { AudioQueuePanel } from "./AudioQueuePanel";
 import { useApp } from "./context";
 import { PiperModelsPanel, piperModelLabel } from "./PiperModelsPanel";
 
@@ -138,6 +145,7 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
 
   const [batchBusy, setBatchBusy] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const [queueState, setQueueState] = useState<AudioQueueState | null>(null);
   const [busyLineId, setBusyLineId] = useState<string | null>(null);
   const [previewCharId, setPreviewCharId] = useState<string | null>(null);
   const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
@@ -147,6 +155,8 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
   const [piperModelIds, setPiperModelIds] = useState<Set<string>>(new Set());
 
   const abortRef = useRef<AbortController | null>(null);
+  const pausedRef = useRef(false);
+  const stoppedRef = useRef(false);
   const previewUrlsRef = useRef<Record<string, string>>({});
 
   const handlePiperStateChange = useCallback((st: PiperInstallStatus, ids: string[]) => {
@@ -176,16 +186,23 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
     Promise.all([
       repo.loadAnalysis(dir),
       repo.loadAudioManifest(dir),
+      repo.loadAudioQueue(dir).catch(() => null),
+      migrateLegacyGeminiKey(platform.secrets, platform.settings).catch(() => []),
       platform.secrets.has("gemini_api_key").catch(() => false),
     ])
-      .then(async ([an, mf, keyOk]) => {
+      .then(async ([an, mf, savedQueue, projects, legacyKeyOk]) => {
         if (!alive) return;
         const effectiveManifest: AudioManifest = mf
           ? { ...mf, model: DEFAULT_TTS_MODEL }
           : createDefaultAudioManifest();
         setAnalysis(an);
         setManifest(effectiveManifest);
-        setHasKey(keyOk);
+        setHasKey(legacyKeyOk || projects.some((p) => p.enabled));
+        if (savedQueue && savedQueue.lineIds.length > 0 && savedQueue.status !== "completed") {
+          setQueueState(normalizeRecoveredQueue(savedQueue, new Date().toISOString()));
+        } else {
+          setQueueState(null);
+        }
         setLoaded(true);
         if (an) await refreshStatuses(an, effectiveManifest);
       })
@@ -247,9 +264,10 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
     const engine = resolveVoiceEngine(voice);
 
     if (engine === "gemini") {
-      const keyOk = await platform.secrets.has("gemini_api_key").catch(() => false);
-      setHasKey(keyOk);
-      if (!keyOk) {
+      const projects = await migrateLegacyGeminiKey(platform.secrets, platform.settings).catch(() => []);
+      const hasAnyEnabled = projects.some((p) => p.enabled);
+      setHasKey(hasAnyEnabled);
+      if (!hasAnyEnabled) {
         setErrorMsg(t("audioNoKeyNotice"));
         return;
       }
@@ -269,13 +287,18 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
           speed: normalizePiperSpeed(voice.piperSpeed),
         });
       } else {
-        wavBytes = await platform.tts.synthesize({
+        const res = await synthesizeGeminiTtsDirect({
+          settings: platform.settings,
+          secrets: platform.secrets,
+          transport: platform.tts,
           model: DEFAULT_TTS_MODEL,
           text: sampleText,
           voice: voice.voiceName,
           style: voice.stylePrompt.trim() || undefined,
           sampleRate: DEFAULT_TTS_SAMPLE_RATE,
+          sleep: platform.sleep,
         });
+        wavBytes = res.wavBytes;
       }
       parseWav(wavBytes);
       const copy = new Uint8Array(wavBytes.byteLength);
@@ -292,7 +315,7 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
     }
   }
 
-  async function runBatch(force: boolean) {
+  async function runBatch(force: boolean, resumeState?: AudioQueueState) {
     if (!analysis || !manifest) return;
     setErrorMsg(null);
     setStatusMsg(null);
@@ -300,7 +323,9 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
     const eligibleLines = analysis.lines.filter((l) => l.included && resolveVoiceForLine(l, manifest));
     const needsGeminiKey = eligibleLines.some((l) => resolveVoiceEngine(resolveVoiceForLine(l, manifest)) === "gemini");
     if (needsGeminiKey) {
-      const keyOk = await platform.secrets.has("gemini_api_key").catch(() => false);
+      const projects = await migrateLegacyGeminiKey(platform.secrets, platform.settings).catch(() => []);
+      const legacyKeyOk = await platform.secrets.has("gemini_api_key").catch(() => false);
+      const keyOk = legacyKeyOk || projects.some((p) => p.enabled);
       setHasKey(keyOk);
       if (!keyOk) {
         setErrorMsg(t("audioNoKeyNotice"));
@@ -310,40 +335,55 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
 
     const ctrl = new AbortController();
     abortRef.current = ctrl;
+    pausedRef.current = false;
+    stoppedRef.current = false;
     setBatchBusy(true);
-    setProgress({ done: 0, total: eligibleLines.length });
+    setProgress({
+      done: resumeState ? resumeState.completedLineIds.length : 0,
+      total: resumeState ? resumeState.lineIds.length : eligibleLines.length,
+    });
 
     try {
-      const res = await synthesizeAll({
+      const res = await runAudioQueue({
         dir,
         analysis,
         manifest: { ...manifest, model: DEFAULT_TTS_MODEL },
         repo,
         fs: platform.fs,
+        settings: platform.settings,
+        secrets: platform.secrets,
         transport: platform.tts,
         piper: platform.piper,
-        force,
-        signal: ctrl.signal,
-        onProgress: async (p) => {
-          setProgress({ done: p.index, total: p.total });
-          setManifest(p.manifest);
-          await refreshStatuses(analysis, p.manifest);
+        resumeState,
+        mode: force ? "all" : "missing_or_stale",
+        sleep: platform.sleep,
+        control: {
+          isPaused: () => pausedRef.current,
+          isStopped: () => stoppedRef.current,
+          signal: ctrl.signal,
+        },
+        onUpdate: async (st, mf) => {
+          setQueueState(st);
+          setProgress({ done: st.completedLineIds.length, total: st.lineIds.length });
+          setManifest(mf);
+          await refreshStatuses(analysis, mf);
         },
       });
+      setQueueState(res.state);
       setManifest(res.manifest);
       await refreshStatuses(analysis, res.manifest);
-      if (res.synthesizedCount === 0 && res.cachedCount === 0) {
-        setStatusMsg(t("audioNoEligibleLines"));
-      } else {
-        setStatusMsg(t("audioBatchDone", { gen: res.synthesizedCount, cached: res.cachedCount }));
+      if (res.state.status === "stopped") {
+        setStatusMsg(t("audioBatchStopped"));
+      } else if (res.state.status === "completed") {
+        const gen = res.state.completedLineIds.length;
+        if (gen === 0) {
+          setStatusMsg(t("audioNoEligibleLines"));
+        } else {
+          setStatusMsg(t("audioBatchDone", { gen, cached: 0 }));
+        }
       }
     } catch (e) {
-      if (e instanceof TtsCancelled) {
-        setStatusMsg(t("audioBatchStopped"));
-      } else {
-        setErrorMsg(err(e));
-      }
-      // Reload latest persisted manifest so already synthesized lines stay visible.
+      setErrorMsg(err(e));
       const latest = await repo.loadAudioManifest(dir).catch(() => null);
       if (latest) {
         setManifest(latest);
@@ -356,6 +396,27 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
     }
   }
 
+  function pauseQueue() {
+    pausedRef.current = true;
+    abortRef.current?.abort();
+  }
+
+  function stopQueue() {
+    stoppedRef.current = true;
+    abortRef.current?.abort();
+    if (!batchBusy && queueState && queueState.status === "paused") {
+      const next: AudioQueueState = {
+        ...queueState,
+        status: "stopped",
+        currentRequestState: "idle",
+        updatedAt: new Date().toISOString(),
+      };
+      setQueueState(next);
+      void repo.saveAudioQueue(dir, next);
+      setStatusMsg(t("audioBatchStopped"));
+    }
+  }
+
   async function resynthesizeOne(lineId: string) {
     if (!analysis || !manifest) return;
     setErrorMsg(null);
@@ -363,13 +424,18 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
 
     const line = analysis.lines.find((l) => l.id === lineId);
     const voice = line ? resolveVoiceForLine(line, manifest) : null;
+    let secretName: string | undefined;
     if (resolveVoiceEngine(voice) === "gemini") {
-      const keyOk = await platform.secrets.has("gemini_api_key").catch(() => false);
+      const projects = await migrateLegacyGeminiKey(platform.secrets, platform.settings).catch(() => []);
+      const active = selectAvailableProject(projects, Date.now());
+      const legacyKeyOk = await platform.secrets.has("gemini_api_key").catch(() => false);
+      const keyOk = Boolean(active) || legacyKeyOk;
       setHasKey(keyOk);
       if (!keyOk) {
         setErrorMsg(t("audioNoKeyNotice"));
         return;
       }
+      secretName = active?.secretName ?? "gemini_api_key";
     }
 
     setBusyLineId(lineId);
@@ -382,6 +448,7 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
         repo,
         fs: platform.fs,
         transport: platform.tts,
+        secretName,
         piper: platform.piper,
         force: true,
       });
@@ -586,8 +653,8 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
           <button className="btn" disabled={batchBusy || busyLineId !== null} onClick={() => void runBatch(true)}>
             {t("audioSynthesizeAll")}
           </button>
-          {batchBusy && (
-            <button className="btn" onClick={() => abortRef.current?.abort()}>
+          {batchBusy && (!queueState || queueState.lineIds.length === 0) && (
+            <button className="btn" onClick={stopQueue}>
               {t("genStop")}
             </button>
           )}
@@ -602,6 +669,16 @@ export function AudioTab(props: { dir: string; onOpenSettings?: () => void }) {
               <div className="progress-fill" style={{ width: `${pct}%` }} />
             </div>
           </div>
+        )}
+
+        {queueState && queueState.lineIds.length > 0 && (
+          <AudioQueuePanel
+            queue={queueState}
+            running={batchBusy}
+            onPause={pauseQueue}
+            onResume={() => void runBatch(queueState.mode === "all", queueState)}
+            onStop={stopQueue}
+          />
         )}
 
         {statusMsg && !batchBusy && (

@@ -1,4 +1,5 @@
 import { GeminiError, type GeminiTransport } from "../../src/core/analysis/gemini";
+import { maskApiKey } from "../../src/core/audio/geminiProjects";
 import { PIPER_VOICES_REVISION } from "../../src/core/audio/piperCatalog";
 import {
   PiperError,
@@ -40,11 +41,17 @@ export function fakePlatform(root: string): FakePlatform {
   const tts: TtsTransport = {
     async synthesize(req) {
       ttsCalls.push(req);
-      if (!secretStore.has("gemini_api_key")) throw new TtsError("no_key", "No Gemini API key saved");
+      const keyName = req.secretName ?? "gemini_api_key";
+      if (!secretStore.has(keyName)) throw new TtsError("no_key", "No Gemini API key saved", undefined, undefined, "project_auth");
       const a = ttsAnswers.shift();
       if (a === undefined) throw new TtsError("unknown", "no scripted TTS answer");
       if (a instanceof Error) throw a;
       return a;
+    },
+    async checkKey(secretName, model) {
+      const keyName = secretName ?? "gemini_api_key";
+      if (!secretStore.has(keyName)) throw new TtsError("no_key", "No Gemini API key saved", undefined, undefined, "project_auth");
+      return `models/${model ?? "gemini-3.8-flash-tts"}`;
     },
   };
   const gemini: GeminiTransport = {
@@ -93,6 +100,13 @@ export function fakePlatform(root: string): FakePlatform {
       async remove(n: SecretName) {
         secretStore.delete(n);
       },
+      async mask(n: SecretName) {
+        const v = secretStore.get(n);
+        return v ? maskApiKey(v) : null;
+      },
+    },
+    async sleep(_ms, signal) {
+      if (signal?.aborted) throw new Error("cancelled");
     },
     settings: {
       get: (k) => settingStore.get(k) ?? null,

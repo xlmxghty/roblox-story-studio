@@ -50,6 +50,7 @@ const tauriSecrets: Secrets = {
   has: (name) => invoke<boolean>("secret_has", { name }),
   set: (name, value) => invoke<void>("secret_set", { name, value }),
   remove: (name) => invoke<void>("secret_delete", { name }),
+  mask: (name) => invoke<string | null>("secret_mask", { name }),
 };
 
 const tauriSettings: AppSettings = {
@@ -99,12 +100,34 @@ const tauriTts: TtsTransport = {
         voice: req.voice,
         style: req.style,
         sampleRate: req.sampleRate,
+        secretName: req.secretName,
       });
       return new Uint8Array(raw);
     } catch (e) {
-      const o = (typeof e === "object" && e !== null ? e : {}) as { code?: string; message?: string; status?: number };
+      const o = (typeof e === "object" && e !== null ? e : {}) as {
+        code?: string;
+        message?: string;
+        status?: number;
+        retryAfterSec?: number;
+        errorScope?: string;
+      };
       const code = CODES.includes(o.code as GeminiErrorCode) ? (o.code as GeminiErrorCode) : "unknown";
-      throw new TtsError(code, o.message ?? String(e), o.status);
+      throw new TtsError(code, o.message ?? String(e), o.status, o.retryAfterSec, o.errorScope as TtsError["errorScope"]);
+    }
+  },
+  async checkKey(secretName, model) {
+    try {
+      return await invoke<string>("gemini_tts_check_key", { secretName, model });
+    } catch (e) {
+      const o = (typeof e === "object" && e !== null ? e : {}) as {
+        code?: string;
+        message?: string;
+        status?: number;
+        retryAfterSec?: number;
+        errorScope?: string;
+      };
+      const code = CODES.includes(o.code as GeminiErrorCode) ? (o.code as GeminiErrorCode) : "unknown";
+      throw new TtsError(code, o.message ?? String(e), o.status, o.retryAfterSec, o.errorScope as TtsError["errorScope"]);
     }
   },
 };

@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { App } from "../src/app/App";
 import { AppProvider } from "../src/app/context";
 import { AnalysisBuilder } from "../src/core/analysis/builder";
+import { addGeminiProject, loadGeminiProjects } from "../src/core/audio/geminiProjects";
 import { DEFAULT_TTS_MODEL, TtsError } from "../src/core/audio/types";
 import { encodePcmToWav } from "../src/core/audio/wav";
 import { ProjectRepository } from "../src/core/repository";
@@ -181,5 +182,31 @@ describe("UI: Audio / TTS tab (Stage 2)", () => {
     await user.click(await screen.findByRole("tab", { name: "Озвучка" }));
 
     expect(await screen.findByText(/добавьте API-ключ Gemini в настройках/i)).toBeTruthy();
+  });
+
+  it("previews character voice via dedicated Gemini TTS project without legacy gemini_api_key and updates project counter", async () => {
+    const user = userEvent.setup();
+    const p = fakePlatform(tempRoot());
+    const projKey = await addGeminiProject(p.secrets, p.settings, {
+      name: "Voiceover Project",
+      apiKey: "AIzaSyDedicatedPreview12345678",
+    });
+    const { arina } = await seedAnalyzedProject(p);
+    p.ttsAnswers.push(fakeWav(0.8));
+
+    mount(p, "ru");
+    await user.click(await screen.findByRole("button", { name: "ОзвучкаТест" }));
+    await user.click(await screen.findByRole("tab", { name: "Озвучка" }));
+
+    await user.selectOptions(await screen.findByLabelText("Голос: Арина"), "Aoede");
+    const arinaCard = screen.getByTestId(`voice-char-${arina.id}`);
+    await user.click(within(arinaCard).getByRole("button", { name: "Прослушать пример" }));
+
+    await waitFor(() => {
+      expect(arinaCard.querySelector("audio")?.getAttribute("src")).toMatch(/^blob:/);
+    });
+    expect(p.ttsCalls).toHaveLength(1);
+    expect(p.ttsCalls[0]?.secretName).toBe(projKey.secretName);
+    expect(loadGeminiProjects(p.settings)[0]?.successfulRequestsInCycle).toBe(1);
   });
 });
