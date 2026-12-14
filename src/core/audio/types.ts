@@ -77,7 +77,8 @@ export type TtsErrorScope =
   | "account_or_model"
   | "rate_limit"
   | "transient"
-  | "bad_request";
+  | "bad_request"
+  | "line_error";
 
 export interface TtsRequest {
   model: string;

@@ -377,7 +377,7 @@ export const en = {
   queuePauseUser: "Queue paused by user.",
   queuePauseInterrupted: "Queue was interrupted when the app closed. You can resume remaining lines.",
   queuePauseNoProjects: "No available Gemini API projects. Add or enable a project in Settings.",
-  queuePauseAllCooldown: "All projects are on cooldown. Resume after the cooldown ends.",
+  queuePauseAllCooldown: "Gemini limit reached: all configured projects are on cooldown. Resume after cooldown ends or add another project.",
   queuePauseAccountLimit: "Gemini limit reached: global account, organization, or model restriction.",
   queuePauseRateLimit: "Queue paused due to temporary rate limiting.",
   queuePauseAuthFailed: "Queue paused: project API keys failed authentication.",

@@ -231,4 +231,96 @@ describe("UI: Audio / TTS tab (Stage 2)", () => {
     expect(within(section).queryByLabelText(/Лимит успешных запросов/i)).toBeNull();
     expect(within(section).queryByLabelText(/Кулдаун проекта/i)).toBeNull();
   });
+
+  it("rotates from an exhausted Gemini project to the next project on click, supports Pause -> Resume without turning into Stop, and recovers cleanly after all projects hit cooldown", async () => {
+    const user = userEvent.setup();
+    const p = fakePlatform(tempRoot());
+    const p1 = await addGeminiProject(p.secrets, p.settings, {
+      name: "Project Alpha",
+      apiKey: "AIzaSyUiAlpha1111111111111111",
+    });
+    const p2 = await addGeminiProject(p.secrets, p.settings, {
+      name: "Project Beta",
+      apiKey: "AIzaSyUiBeta22222222222222222",
+    });
+    await seedAnalyzedProject(p);
+
+    // 1) Start batch: Project Alpha fails with 429 on Line 1 -> switches to Project Beta -> Line 1 succeeds;
+    //    Line 2 blocks in-flight so user can click Pause (`Пауза`), then Resume (`Продолжить`)!
+    let notifyLine2InFlight!: () => void;
+    const line2InFlight = new Promise<void>((resolve) => {
+      notifyLine2InFlight = resolve;
+    });
+    let stallLine2Once = true;
+    p.tts = {
+      async synthesize(req) {
+        p.ttsCalls.push(req);
+        if (req.secretName === p1.secretName) {
+          throw new TtsError("quota", "Resource has been exhausted (e.g. check quota).", 429);
+        }
+        if (req.text === "Как дела?" && stallLine2Once) {
+          stallLine2Once = false;
+          notifyLine2InFlight();
+          return new Promise<Uint8Array>(() => {
+            /* stalled in-flight until user clicks Pause */
+          });
+        }
+        return fakeWav(1.0);
+      },
+    };
+
+    mount(p, "ru");
+    await user.click(await screen.findByRole("button", { name: "ОзвучкаТест" }));
+    await user.click(await screen.findByRole("tab", { name: "Озвучка" }));
+
+    await user.selectOptions(await screen.findByLabelText("Голос: Арина"), "Kore");
+    await user.selectOptions(screen.getByLabelText("Голос: Лиза"), "Aoede");
+
+    await user.click(screen.getByRole("button", { name: "Доозвучить отсутствующие и изменённые" }));
+
+    // Wait until Line 1 rotated Alpha -> Beta, saved WAV, and Line 2 entered synthesis
+    await line2InFlight;
+    await user.click(await screen.findByRole("button", { name: "Пауза" }));
+
+    // Pause MUST keep status="paused" and render the Resume ("Продолжить") button (not turn into "stopped"!)
+    const queuePanel = await screen.findByTestId("audio-queue-panel");
+    expect(await within(queuePanel).findByText(/Очередь поставлена на паузу пользователем/i)).toBeTruthy();
+    const resumeBtn = within(queuePanel).getByRole("button", { name: "Продолжить" });
+
+    // Clicking Resume completes Line 2 on Project Beta without re-voicing Line 1
+    await user.click(resumeBtn);
+    expect(await screen.findByText(/Озвучено: 2, взято из кэша: 0/i)).toBeTruthy();
+
+    expect(p.ttsCalls.map((c) => ({ secret: c.secretName, text: c.text }))).toEqual([
+      { secret: p1.secretName, text: "Привет!" },
+      { secret: p2.secretName, text: "Привет!" },
+      { secret: p2.secretName, text: "Как дела?" },
+      { secret: p2.secretName, text: "Как дела?" },
+    ]);
+
+    // 2) Now suppose Project Beta also hits 429 on a forced re-synthesis -> ends cleanly (not stuck busy),
+    //    and adding Project Gamma allows immediate re-run!
+    p.tts = {
+      async synthesize(req) {
+        p.ttsCalls.push(req);
+        if (req.secretName === p2.secretName) {
+          throw new TtsError("quota", "Daily quota reached on Beta", 429);
+        }
+        return fakeWav(1.1);
+      },
+    };
+
+    await user.click(screen.getByRole("button", { name: "Озвучить всё" }));
+    expect(await screen.findByText(/Достигнут лимит Gemini/i)).toBeTruthy();
+    // Voiceover button is immediately re-enabled (no stuck batchBusy lock!)
+    expect((screen.getByRole("button", { name: "Озвучить всё" }) as HTMLButtonElement).disabled).toBe(false);
+
+    const p3 = await addGeminiProject(p.secrets, p.settings, {
+      name: "Project Gamma",
+      apiKey: "AIzaSyUiGamma3333333333333333",
+    });
+    await user.click(screen.getByRole("button", { name: "Озвучить всё" }));
+    expect(await screen.findByText(/Озвучено: 2, взято из кэша: 0/i)).toBeTruthy();
+    expect(p.ttsCalls.slice(-2).every((c) => c.secretName === p3.secretName)).toBe(true);
+  });
 });

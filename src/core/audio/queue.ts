@@ -3,12 +3,15 @@ import type { Analysis } from "../analysis/types";
 import { join, type FileSystem } from "../fs";
 import type { ProjectRepository } from "../repository";
 import { computeTtsCacheKey, isLineAudioFresh, resolveVoiceEngine } from "./cache";
-import { resolveVoiceForLine, synthesizeLine } from "./engine";
+import { raceWithAbort, resolveVoiceForLine, synthesizeLine } from "./engine";
 import {
   earliestCooldownEndMs,
   GlobalGeminiRateLimiter,
+  MAX_GLOBAL_COOLDOWN_SEC,
   migrateLegacyGeminiKey,
+  projectQuotaGroupKey,
   putProjectOnCooldown,
+  putProjectOnRateLimitCooldown,
   recordProjectTtsSuccess,
   releaseExpiredCooldowns,
   sanitizeLogText,
@@ -22,6 +25,8 @@ import {
   PiperError,
   TtsCancelled,
   TtsError,
+  TtsSpeakerMissingError,
+  TtsValidationError,
   type AudioManifest,
   type PiperTransport,
   type TtsErrorScope,
@@ -43,6 +48,105 @@ export type AudioQueuePauseCode =
   | "transient_exhausted"
   | "piper_error"
   | "error";
+
+export type TtsQueueDiagnosticType =
+  | "queue_started"
+  | "line_started"
+  | "project_selected"
+  | "request_error"
+  | "project_switched"
+  | "line_retry"
+  | "wav_saved"
+  | "queue_finished";
+
+/**
+ * Secret-safe diagnostic record describing every lifecycle step of the TTS queue.
+ * Never contains API keys, Keychain values, or tokens.
+ */
+export interface TtsQueueDiagnosticEvent {
+  timestamp: string;
+  queueId: string;
+  type: TtsQueueDiagnosticType;
+  message: string;
+  lineId?: string;
+  engine?: "gemini" | "piper";
+  projectId?: string;
+  projectName?: string;
+  nextProjectId?: string;
+  nextProjectName?: string;
+  errorCode?: string;
+  errorScope?: TtsErrorScope;
+  httpStatus?: number;
+  cooldownSec?: number;
+  attempt?: number;
+  file?: string;
+  durationSec?: number;
+  queueStatus?: AudioQueueStatus;
+  pauseCode?: AudioQueuePauseCode;
+}
+
+const MAX_DIAGNOSTIC_EVENTS = 250;
+const recentDiagnostics: TtsQueueDiagnosticEvent[] = [];
+
+export function getRecentTtsDiagnostics(): TtsQueueDiagnosticEvent[] {
+  return [...recentDiagnostics];
+}
+
+export function clearTtsDiagnostics(): void {
+  recentDiagnostics.length = 0;
+}
+
+function isTestEnv(): boolean {
+  try {
+    const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
+    if (proc?.env?.VITEST || proc?.env?.NODE_ENV === "test") return true;
+  } catch {
+    /* ignore */
+  }
+  return false;
+}
+
+function recordDiagnostic(
+  ev: TtsQueueDiagnosticEvent,
+  onDiagnostic?: (event: TtsQueueDiagnosticEvent) => void,
+): void {
+  const safeEvent: TtsQueueDiagnosticEvent = {
+    ...ev,
+    message: sanitizeLogText(ev.message),
+    projectName: ev.projectName ? sanitizeLogText(ev.projectName) : undefined,
+    nextProjectName: ev.nextProjectName ? sanitizeLogText(ev.nextProjectName) : undefined,
+  };
+  recentDiagnostics.push(safeEvent);
+  if (recentDiagnostics.length > MAX_DIAGNOSTIC_EVENTS) {
+    recentDiagnostics.splice(0, recentDiagnostics.length - MAX_DIAGNOSTIC_EVENTS);
+  }
+  onDiagnostic?.(safeEvent);
+  if (!isTestEnv()) {
+    const prefix = `[TTS Queue ${safeEvent.queueId}] ${safeEvent.type}`;
+    if (safeEvent.type === "request_error") {
+      console.warn(`${prefix}: ${safeEvent.message}`);
+    } else {
+      console.info(`${prefix}: ${safeEvent.message}`);
+    }
+  }
+}
+
+/**
+ * Per-project directory active run registry so overlapping runs (e.g. rapid tab unmount/remount)
+ * cleanly cancel the stale loop and wait for it to release before starting a new queue.
+ * Entries are unconditionally removed in `finally`, so a lock can never stay stuck.
+ */
+interface ActiveQueueSlot {
+  token: symbol;
+  abort: () => void;
+  done: Promise<void>;
+}
+
+const activeProjectQueues = new Map<string, ActiveQueueSlot>();
+
+export function isProjectQueueActive(dir: string): boolean {
+  return activeProjectQueues.has(dir);
+}
 
 /**
  * Persistent queue state stored in `<project>/audio/queue.json`.
@@ -101,6 +205,7 @@ export interface RunAudioQueueOptions {
   nowMs?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   onUpdate?: (state: AudioQueueState, manifest: AudioManifest, projects: GeminiApiProject[]) => void | Promise<void>;
+  onDiagnostic?: (event: TtsQueueDiagnosticEvent) => void;
 }
 
 export interface RunAudioQueueResult {
@@ -207,35 +312,206 @@ export function buildFailedLinesRetryQueue(
     status: failedIds.length === 0 ? "completed" : "paused",
     pauseCode: failedIds.length === 0 ? undefined : "user_paused",
     pauseReason: undefined,
+    activeProjectId: undefined,
+    activeProjectName: undefined,
     currentRequestState: "idle",
     activeLineId: undefined,
     updatedAt: nowIso,
   };
 }
 
-function classifyErrorScope(e: TtsError): TtsErrorScope {
-  if (e.errorScope) return e.errorScope;
-  if (e.status === 401 || e.code === "no_key") return "project_auth";
-  if (e.status === 403 || e.code === "auth") return "account_or_model";
-  if (e.status === 429 || e.code === "quota") return "account_or_model";
-  if (e.code === "server" || e.code === "network") return "transient";
-  if (e.code === "bad_request") return "bad_request";
-  return "account_or_model";
+function stripUrlsFromSignal(s: string): string {
+  return s.replace(/https?:\/\/\S+/gi, " ");
+}
+
+/**
+ * Classifies any TTS or line validation error into an actionable scope so that:
+ * - Project/key auth and quota errors rotate cleanly to the next available Google Cloud Project;
+ * - RPM/TPM rate limits rotate to another available project (or apply bounded short backoff if single-project);
+ * - Line-specific errors (bad text, empty audio, invalid WAV, content block) fail ONLY that line without rotating keys;
+ * - True global account/org/region/model restrictions pause the queue cleanly without infinite rotation.
+ */
+export function classifyTtsError(rawErr: unknown): { ttsErr: TtsError; scope: TtsErrorScope } {
+  if (
+    rawErr instanceof TtsValidationError ||
+    rawErr instanceof TtsSpeakerMissingError ||
+    (rawErr instanceof Error && rawErr.name === "WavFormatError")
+  ) {
+    const safeMsg = sanitizeLogText(rawErr.message);
+    return {
+      ttsErr: new TtsError("bad_request", safeMsg, undefined, undefined, "line_error"),
+      scope: "line_error",
+    };
+  }
+
+  const ttsErr =
+    rawErr instanceof TtsError
+      ? rawErr
+      : new TtsError("unknown", sanitizeLogText(rawErr instanceof Error ? rawErr.message : String(rawErr)));
+
+  if (ttsErr.errorScope) {
+    return { ttsErr, scope: ttsErr.errorScope };
+  }
+
+  if (ttsErr.status === 401 || ttsErr.code === "no_key") {
+    return { ttsErr, scope: "project_auth" };
+  }
+  if (ttsErr.code === "bad_request" || ttsErr.status === 400 || ttsErr.status === 404) {
+    return { ttsErr, scope: "bad_request" };
+  }
+  if (ttsErr.code === "blocked" || ttsErr.code === "empty") {
+    return { ttsErr, scope: "line_error" };
+  }
+
+  const sig = stripUrlsFromSignal(ttsErr.message).toLowerCase();
+
+  if (ttsErr.status === 403 || ttsErr.code === "auth") {
+    const isGlobal =
+      sig.includes("billing_disabled") ||
+      sig.includes("billing") ||
+      sig.includes("account_suspended") ||
+      sig.includes("region_not_supported") ||
+      sig.includes("user_location_unsupported") ||
+      sig.includes("user location is not supported") ||
+      sig.includes("location_not_supported") ||
+      sig.includes("org_policy") ||
+      sig.includes("organization");
+    const isLocalKey =
+      !isGlobal &&
+      (sig.includes("api_key_invalid") ||
+        sig.includes("api_key_expired") ||
+        sig.includes("api_key_revoked") ||
+        sig.includes("api_key_service_blocked") ||
+        sig.includes("service_disabled") ||
+        sig.includes("access_not_configured") ||
+        sig.includes("consumer_suspended") ||
+        sig.includes("consumer_invalid") ||
+        sig.includes("project_deleted") ||
+        sig.includes("project_invalid") ||
+        sig.includes("api key not valid") ||
+        sig.includes("api key expired") ||
+        sig.includes("invalid api key") ||
+        sig.includes("has not been used in project") ||
+        sig.includes("caller does not have permission") ||
+        sig.includes("keychain error"));
+    return { ttsErr, scope: isLocalKey ? "project_auth" : "account_or_model" };
+  }
+
+  if (ttsErr.status === 429 || ttsErr.code === "quota") {
+    const isGlobal =
+      sig.includes("organization") ||
+      sig.includes("org_policy") ||
+      sig.includes("account_suspended") ||
+      sig.includes("account_quota") ||
+      sig.includes("account quota") ||
+      sig.includes("model_overloaded") ||
+      sig.includes("model overloaded") ||
+      sig.includes("service overloaded") ||
+      sig.includes("server overloaded") ||
+      sig.includes("capacity") ||
+      sig.includes("global_quota") ||
+      sig.includes("global quota");
+    if (isGlobal) {
+      return { ttsErr, scope: "account_or_model" };
+    }
+    const isDailyOrZero =
+      sig.includes("perday") ||
+      sig.includes("per_day") ||
+      sig.includes("per day") ||
+      sig.includes("daily") ||
+      sig.includes("limit: 0") ||
+      sig.includes("limit=0");
+    const isRpm =
+      !isDailyOrZero &&
+      (sig.includes("rate_limit") ||
+        sig.includes("rate limit") ||
+        sig.includes("per minute") ||
+        sig.includes("perminute") ||
+        sig.includes("per_minute") ||
+        sig.includes("per second") ||
+        sig.includes("persecond") ||
+        sig.includes("per_second") ||
+        sig.includes("rpm") ||
+        sig.includes("tpm") ||
+        sig.includes("rps") ||
+        sig.includes("too many requests"));
+    return { ttsErr, scope: isRpm ? "rate_limit" : "project_quota" };
+  }
+
+  if (ttsErr.code === "server" || ttsErr.code === "network" || (ttsErr.status !== undefined && ttsErr.status >= 500)) {
+    return { ttsErr, scope: "transient" };
+  }
+
+  // Unknown format/decode/runtime line errors affect only the current line and must neither
+  // claim a global Google account ban nor spin through all API keys.
+  return { ttsErr, scope: "line_error" };
 }
 
 function makeQueueId(nowMs: number): string {
   return `q_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+const ERROR_PAUSE_CODES: ReadonlySet<AudioQueuePauseCode> = new Set([
+  "all_projects_cooldown",
+  "rate_limit",
+  "transient_exhausted",
+  "auth_failed",
+  "account_or_model_limit",
+  "no_projects",
+  "error",
+]);
+
 /**
  * Executes or resumes a persistent, sequential TTS queue with:
+ * - Per-project active-run coordination (cancels any stale loop on the same project and always releases in `finally`);
  * - Global persistent rate limiting across all Gemini TTS projects and app restarts;
- * - Adaptive per-project rotation without artificial request caps (progressive 15 → 30 → 60 → 120 → 240 min cooldown on confirmed project quota 429);
- * - Strict error classification (never rotates around global account/org/model/billing limits);
+ * - Adaptive per-project rotation without artificial request caps (progressive 15 → 30 → 60 → 120 → 240 min cooldown on project quota 429, short RPM cooldown on RPM/TPM 429);
+ * - Strict error classification (rotates across projects on project quota/auth/RPM errors, skips broken lines without key rotation, pauses cleanly on global account/model restrictions);
  * - Immediate per-line WAV + manifest + queue persistence;
  * - Complete independence of local Piper lines from Gemini keys and rate limits.
  */
 export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudioQueueResult> {
+  // If a previous queue run for this project directory is still winding down, abort it and wait for release.
+  const prevSlot = activeProjectQueues.get(opts.dir);
+  if (prevSlot) {
+    prevSlot.abort();
+    await prevSlot.done.catch(() => undefined);
+  }
+
+  const slotCtrl = new AbortController();
+  const forwardExternalAbort = () => slotCtrl.abort();
+  if (opts.control?.signal) {
+    if (opts.control.signal.aborted) {
+      slotCtrl.abort();
+    } else {
+      opts.control.signal.addEventListener("abort", forwardExternalAbort, { once: true });
+    }
+  }
+
+  let releaseDone!: () => void;
+  const donePromise = new Promise<void>((resolve) => {
+    releaseDone = resolve;
+  });
+  const token = Symbol("tts_queue_run");
+  activeProjectQueues.set(opts.dir, {
+    token,
+    abort: () => slotCtrl.abort(),
+    done: donePromise,
+  });
+
+  try {
+    return await executeAudioQueue(opts, slotCtrl.signal);
+  } finally {
+    opts.control?.signal?.removeEventListener("abort", forwardExternalAbort);
+    const current = activeProjectQueues.get(opts.dir);
+    if (current?.token === token) {
+      activeProjectQueues.delete(opts.dir);
+    }
+    releaseDone();
+  }
+}
+
+async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: AbortSignal): Promise<RunAudioQueueResult> {
   const nowMs = opts.nowMs ?? (() => Date.now());
   const nowIso = () => new Date(nowMs()).toISOString();
   const sleep = opts.sleep ?? defaultSleep;
@@ -245,19 +521,25 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
 
   // Ensure legacy single key is migrated automatically without user re-entry.
   let projects = await migrateLegacyGeminiKey(opts.secrets, opts.settings, { now: nowIso });
+  projects = releaseExpiredCooldowns(opts.settings, nowMs());
   let manifest = opts.manifest;
 
   let state: AudioQueueState;
   if (opts.resumeState) {
+    const clearStalePreferredProject =
+      opts.resumeState.pauseCode !== undefined && ERROR_PAUSE_CODES.has(opts.resumeState.pauseCode);
     state = {
       ...opts.resumeState,
       lineIds: [...opts.resumeState.lineIds],
       completedLineIds: [...opts.resumeState.completedLineIds],
       pendingLineIds: [...opts.resumeState.pendingLineIds],
       failedLines: { ...opts.resumeState.failedLines },
+      activeProjectId: clearStalePreferredProject ? undefined : opts.resumeState.activeProjectId,
+      activeProjectName: clearStalePreferredProject ? undefined : opts.resumeState.activeProjectName,
       status: "running",
       pauseCode: undefined,
       pauseReason: undefined,
+      nextAllowedAt: undefined,
       currentRequestState: "idle",
       updatedAt: nowIso(),
     };
@@ -288,39 +570,81 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
     };
   }
 
+  const emit = (partial: Omit<TtsQueueDiagnosticEvent, "timestamp" | "queueId">) => {
+    recordDiagnostic(
+      {
+        timestamp: nowIso(),
+        queueId: state.queueId,
+        ...partial,
+      },
+      opts.onDiagnostic,
+    );
+  };
+
   const persistAndNotify = async () => {
     state.updatedAt = nowIso();
     await opts.repo.saveAudioQueue(opts.dir, state);
     await opts.onUpdate?.({ ...state, failedLines: { ...state.failedLines } }, manifest, projects);
   };
 
+  emit({
+    type: "queue_started",
+    message: `Queue started (mode=${state.mode}, pending=${state.pendingLineIds.length}, total=${state.lineIds.length})`,
+    queueStatus: state.status,
+  });
+
   await persistAndNotify();
   if (state.pendingLineIds.length === 0) {
     state.status = "completed";
     state.currentRequestState = "idle";
     state.activeLineId = undefined;
+    state.nextAllowedAt = undefined;
     await persistAndNotify();
+    emit({
+      type: "queue_finished",
+      message: "Queue completed (no pending lines to synthesize)",
+      queueStatus: "completed",
+    });
     return { state, manifest, projects };
   }
 
-  const shouldStop = () => Boolean(opts.control?.isStopped() || opts.control?.signal?.aborted);
-  const shouldPause = () => Boolean(opts.control?.isPaused());
+  // Note: `AudioTab.pauseQueue()` sets `pausedRef.current = true` AND aborts `signal` to interrupt sleeps/HTTP waits.
+  // Always check `shouldPause()` BEFORE treating `effectiveSignal.aborted` as a permanent stop!
+  const shouldPause = () => Boolean(opts.control?.isPaused() && !opts.control?.isStopped());
+  const shouldStop = () => Boolean(opts.control?.isStopped() || (effectiveSignal.aborted && !shouldPause()));
 
-  while (state.pendingLineIds.length > 0) {
-    if (shouldStop()) {
-      state.status = "stopped";
-      state.currentRequestState = "idle";
-      state.activeLineId = undefined;
-      await persistAndNotify();
-      return { state, manifest, projects };
-    }
+  const finishCancelledOrPaused = async (): Promise<RunAudioQueueResult> => {
     if (shouldPause()) {
       state.status = "paused";
       state.pauseCode = "user_paused";
       state.currentRequestState = "idle";
       state.activeLineId = undefined;
+      state.nextAllowedAt = undefined;
       await persistAndNotify();
+      emit({
+        type: "queue_finished",
+        message: `Queue paused by user (${state.completedLineIds.length}/${state.lineIds.length} completed)`,
+        queueStatus: "paused",
+        pauseCode: "user_paused",
+      });
       return { state, manifest, projects };
+    }
+    state.status = "stopped";
+    state.currentRequestState = "idle";
+    state.activeLineId = undefined;
+    state.nextAllowedAt = undefined;
+    await persistAndNotify();
+    emit({
+      type: "queue_finished",
+      message: `Queue stopped (${state.completedLineIds.length}/${state.lineIds.length} completed)`,
+      queueStatus: "stopped",
+    });
+    return { state, manifest, projects };
+  };
+
+  while (state.pendingLineIds.length > 0) {
+    if (shouldPause() || shouldStop()) {
+      return finishCancelledOrPaused();
     }
 
     const lineId = state.pendingLineIds[0]!;
@@ -335,6 +659,13 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
 
     const engine = resolveVoiceEngine(voice);
     state.activeLineId = lineId;
+
+    emit({
+      type: "line_started",
+      lineId,
+      engine,
+      message: `Processing line ${lineId} (${state.completedLineIds.length + 1}/${state.lineIds.length}) via ${engine}`,
+    });
 
     // 1. Local Piper lines run directly without Gemini keys or Gemini rate limits.
     if (engine === "piper") {
@@ -351,7 +682,7 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
           transport: opts.transport,
           piper: opts.piper,
           force: state.mode === "all",
-          signal: opts.control?.signal,
+          signal: effectiveSignal,
           now: nowIso,
         });
         manifest = res.manifest;
@@ -359,14 +690,19 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
         if (!state.completedLineIds.includes(lineId)) state.completedLineIds.push(lineId);
         delete state.failedLines[lineId];
         state.currentRequestState = "idle";
+        emit({
+          type: "wav_saved",
+          lineId,
+          engine: "piper",
+          file: res.entry.file,
+          durationSec: res.entry.durationSec,
+          message: `Saved Piper WAV ${res.entry.file} (${res.entry.durationSec}s)`,
+        });
         await persistAndNotify();
         continue;
       } catch (e) {
-        if (e instanceof TtsCancelled || shouldStop()) {
-          state.status = "stopped";
-          state.currentRequestState = "idle";
-          await persistAndNotify();
-          return { state, manifest, projects };
+        if (e instanceof TtsCancelled || shouldPause() || shouldStop()) {
+          return finishCancelledOrPaused();
         }
         const msg = sanitizeLogText(e instanceof Error ? e.message : String(e));
         state.failedLines[lineId] = msg;
@@ -374,7 +710,21 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
         state.pauseCode = e instanceof PiperError ? "piper_error" : "error";
         state.pauseReason = msg;
         state.currentRequestState = "idle";
+        state.activeLineId = undefined;
+        emit({
+          type: "request_error",
+          lineId,
+          engine: "piper",
+          errorCode: e instanceof PiperError ? e.code : "unknown",
+          message: `Piper error on line ${lineId}: ${msg}`,
+        });
         await persistAndNotify();
+        emit({
+          type: "queue_finished",
+          queueStatus: "paused",
+          pauseCode: state.pauseCode,
+          message: `Queue paused due to Piper error: ${msg}`,
+        });
         return { state, manifest, projects };
       }
     }
@@ -403,24 +753,16 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
       }
     }
 
-    // 3. Process this Gemini line with bounded retries & project rotation where permitted.
+    // 3. Process this Gemini line with bounded retries & automatic project rotation.
     const triedProjectIds = new Set<string>();
     let transientAttempts = 0;
+    let projectSwitchCount = 0;
+    let lastProjectErrorMsg: string | undefined;
     let lineFinished = false;
 
     while (!lineFinished) {
-      if (shouldStop()) {
-        state.status = "stopped";
-        state.currentRequestState = "idle";
-        await persistAndNotify();
-        return { state, manifest, projects };
-      }
-      if (shouldPause()) {
-        state.status = "paused";
-        state.pauseCode = "user_paused";
-        state.currentRequestState = "idle";
-        await persistAndNotify();
-        return { state, manifest, projects };
+      if (shouldPause() || shouldStop()) {
+        return finishCancelledOrPaused();
       }
 
       projects = releaseExpiredCooldowns(opts.settings, nowMs());
@@ -436,7 +778,11 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
         state.status = "paused";
         state.activeProjectId = undefined;
         state.activeProjectName = undefined;
+        state.activeLineId = undefined;
         state.currentRequestState = "idle";
+        if (lastProjectErrorMsg) {
+          state.pauseReason = lastProjectErrorMsg;
+        }
         if (!hasAnyEnabled) {
           state.pauseCode = "no_projects";
         } else if (allAuthFailed) {
@@ -448,11 +794,39 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
           state.pauseCode = "no_projects";
         }
         await persistAndNotify();
+        emit({
+          type: "queue_finished",
+          lineId,
+          queueStatus: "paused",
+          pauseCode: state.pauseCode,
+          message: `Queue paused (${state.pauseCode}): no available Gemini projects remaining${lastProjectErrorMsg ? ` — ${lastProjectErrorMsg}` : ""}`,
+        });
         return { state, manifest, projects };
       }
 
       state.activeProjectId = selected.id;
       state.activeProjectName = selected.name;
+
+      emit({
+        type: "project_selected",
+        lineId,
+        engine: "gemini",
+        projectId: selected.id,
+        projectName: selected.name,
+        message: `Selected Gemini project "${selected.name}" (${selected.id}) for line ${lineId}`,
+      });
+
+      if (projectSwitchCount > 0 || transientAttempts > 0) {
+        emit({
+          type: "line_retry",
+          lineId,
+          engine: "gemini",
+          projectId: selected.id,
+          projectName: selected.name,
+          attempt: projectSwitchCount + transientAttempts + 1,
+          message: `Retrying line ${lineId} via project "${selected.name}" (${selected.id})`,
+        });
+      }
 
       // Enforce global persistent rate limit BEFORE every Gemini TTS request.
       const nextAllowedMs = rateLimiter.getNextAllowedAtMs(nowMs());
@@ -461,32 +835,19 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
         state.nextAllowedAt = new Date(nextAllowedMs).toISOString();
         await persistAndNotify();
         try {
-          await sleep(nextAllowedMs - nowMs(), opts.control?.signal);
+          await sleep(nextAllowedMs - nowMs(), effectiveSignal);
         } catch (e) {
-          if (e instanceof TtsCancelled || shouldStop()) {
-            state.status = "stopped";
-            state.currentRequestState = "idle";
-            await persistAndNotify();
-            return { state, manifest, projects };
+          if (e instanceof TtsCancelled || shouldPause() || shouldStop()) {
+            return finishCancelledOrPaused();
           }
           throw e;
         }
-        if (shouldStop()) {
-          state.status = "stopped";
-          state.currentRequestState = "idle";
-          await persistAndNotify();
-          return { state, manifest, projects };
-        }
-        if (shouldPause()) {
-          state.status = "paused";
-          state.pauseCode = "user_paused";
-          state.currentRequestState = "idle";
-          await persistAndNotify();
-          return { state, manifest, projects };
+        if (shouldPause() || shouldStop()) {
+          return finishCancelledOrPaused();
         }
       }
 
-      state.currentRequestState = transientAttempts > 0 ? "retrying" : "synthesizing";
+      state.currentRequestState = projectSwitchCount > 0 || transientAttempts > 0 ? "retrying" : "synthesizing";
       state.nextAllowedAt = undefined;
       await persistAndNotify();
 
@@ -505,7 +866,7 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
           piper: opts.piper,
           secretName: selected.secretName,
           force: state.mode === "all",
-          signal: opts.control?.signal,
+          signal: effectiveSignal,
           now: nowIso,
         });
         manifest = res.manifest;
@@ -520,24 +881,40 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
         delete state.failedLines[lineId];
         state.currentRequestState = "idle";
         lineFinished = true;
+        emit({
+          type: "wav_saved",
+          lineId,
+          engine: "gemini",
+          projectId: selected.id,
+          projectName: selected.name,
+          file: res.entry.file,
+          durationSec: res.entry.durationSec,
+          message: `Saved WAV ${res.entry.file} (${res.entry.durationSec}s) using project "${selected.name}"`,
+        });
         await persistAndNotify();
       } catch (e) {
-        if (e instanceof TtsCancelled || shouldStop()) {
-          state.status = "stopped";
-          state.currentRequestState = "idle";
-          await persistAndNotify();
-          return { state, manifest, projects };
+        if (e instanceof TtsCancelled || shouldPause() || shouldStop()) {
+          return finishCancelledOrPaused();
         }
 
-        const ttsErr =
-          e instanceof TtsError
-            ? e
-            : new TtsError("unknown", sanitizeLogText(e instanceof Error ? e.message : String(e)));
+        const { ttsErr, scope } = classifyTtsError(e);
         const safeMsg = sanitizeLogText(ttsErr.message);
-        const scope = classifyErrorScope(ttsErr);
 
-        // A. Invalid request (400/404): never retry.
-        if (scope === "bad_request") {
+        emit({
+          type: "request_error",
+          lineId,
+          engine: "gemini",
+          projectId: selected.id,
+          projectName: selected.name,
+          errorCode: ttsErr.code,
+          errorScope: scope,
+          httpStatus: ttsErr.status,
+          message: `Error on line ${lineId} via project "${selected.name}" [code=${ttsErr.code}, scope=${scope}${ttsErr.status ? `, http=${ttsErr.status}` : ""}]: ${safeMsg}`,
+        });
+
+        // A. Line-specific error (400/404 bad_request, empty audio, content block, invalid WAV):
+        // Never penalize the API key and never spin through all projects — mark this line failed and continue.
+        if (scope === "bad_request" || scope === "line_error") {
           state.failedLines[lineId] = safeMsg;
           state.pendingLineIds.shift();
           state.currentRequestState = "idle";
@@ -546,73 +923,221 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
           continue;
         }
 
-        // B. Confirmed local project auth issue (401 or local 403): disable this project and switch.
+        // B. Local project auth/Keychain error (401, missing key, or project-scoped 403):
+        // Mark this project as auth_error and switch immediately to the next available project.
         if (scope === "project_auth") {
           projects = updateGeminiProject(opts.settings, selected.id, {
             status: "auth_error",
             lastError: safeMsg,
           });
+          lastProjectErrorMsg = safeMsg;
           triedProjectIds.add(selected.id);
+          projectSwitchCount += 1;
+          transientAttempts = 0;
           state.activeProjectId = undefined;
           state.activeProjectName = undefined;
+          const nextProj = selectAvailableProject(projects, nowMs(), { excludeIds: triedProjectIds });
+          emit({
+            type: "project_switched",
+            lineId,
+            projectId: selected.id,
+            projectName: selected.name,
+            nextProjectId: nextProj?.id,
+            nextProjectName: nextProj?.name,
+            errorScope: scope,
+            message: nextProj
+              ? `Switching from "${selected.name}" (auth_error) to "${nextProj.name}"`
+              : `Project "${selected.name}" marked auth_error; no more available projects`,
+          });
           await persistAndNotify();
           continue;
         }
 
-        // C. Confirmed per-project quota exhaustion: apply progressive adaptive cooldown (or Retry-After) and switch.
+        // C. Per-project quota exhaustion (HTTP 429 daily / free-tier / project quota):
+        // Apply progressive adaptive cooldown (15 → 30 → 60 → 120 → 240 min, or project Retry-After)
+        // strictly to this project (NEVER to GlobalGeminiRateLimiter) and switch to the next project.
         if (scope === "project_quota") {
           const cd = putProjectOnCooldown(opts.settings, selected.id, nowMs(), safeMsg, ttsErr.retryAfterSec);
           projects = cd.projects;
+          lastProjectErrorMsg = safeMsg;
+          const selectedGroup = projectQuotaGroupKey(selected);
+          for (const p of projects) {
+            if (projectQuotaGroupKey(p) === selectedGroup) {
+              triedProjectIds.add(p.id);
+            }
+          }
           triedProjectIds.add(selected.id);
+          projectSwitchCount += 1;
+          transientAttempts = 0;
           state.activeProjectId = undefined;
           state.activeProjectName = undefined;
+          const nextProj = selectAvailableProject(projects, nowMs(), { excludeIds: triedProjectIds });
+          emit({
+            type: "project_switched",
+            lineId,
+            projectId: selected.id,
+            projectName: selected.name,
+            nextProjectId: nextProj?.id,
+            nextProjectName: nextProj?.name,
+            errorScope: scope,
+            cooldownSec: cd.cooldownSec,
+            message: nextProj
+              ? `Project "${selected.name}" placed on cooldown (${Math.round(cd.cooldownSec / 60)}m); switching to "${nextProj.name}"`
+              : `Project "${selected.name}" placed on cooldown (${Math.round(cd.cooldownSec / 60)}m); all projects exhausted`,
+          });
           await persistAndNotify();
           continue;
         }
 
-        // D. Global account / organization / model / billing / ambiguous 429 or 403:
-        // NEVER rotate around this restriction. Pause the entire queue and preserve progress.
-        if (scope === "account_or_model") {
-          state.status = "paused";
-          state.pauseCode = "account_or_model_limit";
-          state.pauseReason = safeMsg;
-          state.currentRequestState = "idle";
-          if (ttsErr.retryAfterSec) {
-            const until = rateLimiter.applyGlobalCooldown(nowMs(), ttsErr.retryAfterSec);
-            state.nextAllowedAt = new Date(until).toISOString();
+        // D. Per-minute / per-second rate limit (HTTP 429 RPM/TPM/RPS):
+        // If another project is available, put ONLY this project on a short RPM cooldown (without escalating
+        // daily consecutiveQuotaHits) and rotate immediately to the next project!
+        // If NO other project is available, perform bounded short backoff retries (never multi-hour hangs).
+        if (scope === "rate_limit") {
+          const selectedGroup = projectQuotaGroupKey(selected);
+          const excludeIfSwitched = new Set(triedProjectIds);
+          for (const p of projects) {
+            if (projectQuotaGroupKey(p) === selectedGroup) {
+              excludeIfSwitched.add(p.id);
+            }
           }
-          await persistAndNotify();
-          return { state, manifest, projects };
-        }
+          const nextProj = selectAvailableProject(projects, nowMs(), { excludeIds: excludeIfSwitched });
 
-        // E. Temporary rate limit (429 RPM/RPS) or transient 5xx/network error:
-        // Wait Retry-After or exponential backoff, up to `maxTransientRetries` times (no infinite retries).
-        if (scope === "rate_limit" || scope === "transient") {
+          if (nextProj) {
+            const cd = putProjectOnRateLimitCooldown(opts.settings, selected.id, nowMs(), safeMsg, ttsErr.retryAfterSec);
+            projects = cd.projects;
+            lastProjectErrorMsg = safeMsg;
+            for (const id of excludeIfSwitched) triedProjectIds.add(id);
+            projectSwitchCount += 1;
+            transientAttempts = 0;
+            state.activeProjectId = undefined;
+            state.activeProjectName = undefined;
+            emit({
+              type: "project_switched",
+              lineId,
+              projectId: selected.id,
+              projectName: selected.name,
+              nextProjectId: nextProj.id,
+              nextProjectName: nextProj.name,
+              errorScope: scope,
+              cooldownSec: cd.cooldownSec,
+              message: `Project "${selected.name}" hit RPM/TPM limit (short cooldown ${cd.cooldownSec}s); switching to "${nextProj.name}"`,
+            });
+            await persistAndNotify();
+            continue;
+          }
+
           transientAttempts += 1;
-          if (transientAttempts > maxTransientRetries) {
+          const rawBackoffSec = ttsErr.retryAfterSec ?? baseBackoffSec * Math.pow(2, transientAttempts - 1);
+          if (transientAttempts > maxTransientRetries || rawBackoffSec > MAX_GLOBAL_COOLDOWN_SEC) {
+            const cd = putProjectOnRateLimitCooldown(opts.settings, selected.id, nowMs(), safeMsg, ttsErr.retryAfterSec);
+            projects = cd.projects;
             state.failedLines[lineId] = safeMsg;
             state.status = "paused";
-            state.pauseCode = scope === "rate_limit" ? "rate_limit" : "transient_exhausted";
+            state.pauseCode = "rate_limit";
             state.pauseReason = safeMsg;
+            state.activeProjectId = undefined;
+            state.activeProjectName = undefined;
+            state.activeLineId = undefined;
             state.currentRequestState = "idle";
+            state.nextAllowedAt = cd.cooldownUntil;
             await persistAndNotify();
+            emit({
+              type: "queue_finished",
+              lineId,
+              queueStatus: "paused",
+              pauseCode: "rate_limit",
+              message: `Queue paused due to RPM/TPM rate limit with no alternative projects: ${safeMsg}`,
+            });
             return { state, manifest, projects };
           }
-          const backoffSec = ttsErr.retryAfterSec ?? baseBackoffSec * Math.pow(2, transientAttempts - 1);
-          const until = rateLimiter.applyGlobalCooldown(nowMs(), backoffSec);
+
+          const until = rateLimiter.applyGlobalCooldown(nowMs(), rawBackoffSec);
           state.currentRequestState = "retrying";
           state.nextAllowedAt = new Date(until).toISOString();
           await persistAndNotify();
           continue;
         }
 
-        // F. Any other error (format/empty/unknown): pause queue without infinite retries.
-        state.failedLines[lineId] = safeMsg;
+        // E. Transient 5xx server or network error:
+        // Retry with bounded exponential backoff; if retries on this project are exhausted on a 5xx server
+        // error and another project is available, switch to the next project before giving up.
+        if (scope === "transient") {
+          transientAttempts += 1;
+          const rawBackoffSec = ttsErr.retryAfterSec ?? baseBackoffSec * Math.pow(2, transientAttempts - 1);
+          if (transientAttempts > maxTransientRetries || rawBackoffSec > MAX_GLOBAL_COOLDOWN_SEC) {
+            if (ttsErr.code !== "network") {
+              const excludeCurrent = new Set(triedProjectIds);
+              excludeCurrent.add(selected.id);
+              const nextProj = selectAvailableProject(projects, nowMs(), { excludeIds: excludeCurrent });
+              if (nextProj) {
+                triedProjectIds.add(selected.id);
+                projectSwitchCount += 1;
+                transientAttempts = 0;
+                lastProjectErrorMsg = safeMsg;
+                state.activeProjectId = undefined;
+                state.activeProjectName = undefined;
+                emit({
+                  type: "project_switched",
+                  lineId,
+                  projectId: selected.id,
+                  projectName: selected.name,
+                  nextProjectId: nextProj.id,
+                  nextProjectName: nextProj.name,
+                  errorScope: scope,
+                  message: `Project "${selected.name}" failed after ${maxTransientRetries} server retries; switching to "${nextProj.name}"`,
+                });
+                await persistAndNotify();
+                continue;
+              }
+            }
+
+            state.failedLines[lineId] = safeMsg;
+            state.status = "paused";
+            state.pauseCode = "transient_exhausted";
+            state.pauseReason = safeMsg;
+            state.activeProjectId = undefined;
+            state.activeProjectName = undefined;
+            state.activeLineId = undefined;
+            state.currentRequestState = "idle";
+            await persistAndNotify();
+            emit({
+              type: "queue_finished",
+              lineId,
+              queueStatus: "paused",
+              pauseCode: "transient_exhausted",
+              message: `Queue paused after transient error retries exhausted: ${safeMsg}`,
+            });
+            return { state, manifest, projects };
+          }
+
+          const until = rateLimiter.applyGlobalCooldown(nowMs(), rawBackoffSec);
+          state.currentRequestState = "retrying";
+          state.nextAllowedAt = new Date(until).toISOString();
+          await persistAndNotify();
+          continue;
+        }
+
+        // F. Global account / organization / region / billing / model-overload restriction:
+        // Never rotate around global restrictions, and never write multi-hour locks into GlobalGeminiRateLimiter.
         state.status = "paused";
-        state.pauseCode = "error";
+        state.pauseCode = "account_or_model_limit";
         state.pauseReason = safeMsg;
+        state.activeProjectId = undefined;
+        state.activeProjectName = undefined;
+        state.activeLineId = undefined;
         state.currentRequestState = "idle";
+        if (ttsErr.retryAfterSec && ttsErr.retryAfterSec > 0) {
+          state.nextAllowedAt = new Date(nowMs() + ttsErr.retryAfterSec * 1000).toISOString();
+        }
         await persistAndNotify();
+        emit({
+          type: "queue_finished",
+          lineId,
+          queueStatus: "paused",
+          pauseCode: "account_or_model_limit",
+          message: `Queue paused due to global account/model restriction: ${safeMsg}`,
+        });
         return { state, manifest, projects };
       }
     }
@@ -623,6 +1148,11 @@ export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudi
   state.activeLineId = undefined;
   state.nextAllowedAt = undefined;
   await persistAndNotify();
+  emit({
+    type: "queue_finished",
+    queueStatus: "completed",
+    message: `Queue completed (${state.completedLineIds.length}/${state.lineIds.length} voiced, ${Object.keys(state.failedLines).length} failed)`,
+  });
   return { state, manifest, projects };
 }
 
@@ -683,25 +1213,24 @@ export async function synthesizeGeminiTtsDirect(
     rateLimiter.recordRequest(nowMs());
 
     try {
-      const wavBytes = await opts.transport.synthesize({
-        model: opts.model,
-        text: opts.text,
-        voice: opts.voice,
-        style: opts.style,
-        sampleRate: opts.sampleRate,
-        secretName: selected.secretName,
-      });
+      const wavBytes = await raceWithAbort(
+        opts.transport.synthesize({
+          model: opts.model,
+          text: opts.text,
+          voice: opts.voice,
+          style: opts.style,
+          sampleRate: opts.sampleRate,
+          secretName: selected.secretName,
+        }),
+        opts.signal,
+      );
       recordProjectTtsSuccess(opts.settings, selected.id, nowMs());
       return { wavBytes, project: selected };
     } catch (e) {
       if (e instanceof TtsCancelled || opts.signal?.aborted) throw new TtsCancelled();
 
-      const ttsErr =
-        e instanceof TtsError
-          ? e
-          : new TtsError("unknown", sanitizeLogText(e instanceof Error ? e.message : String(e)));
+      const { ttsErr, scope } = classifyTtsError(e);
       const safeMsg = sanitizeLogText(ttsErr.message);
-      const scope = classifyErrorScope(ttsErr);
 
       if (scope === "project_auth") {
         updateGeminiProject(opts.settings, selected.id, {
@@ -713,14 +1242,33 @@ export async function synthesizeGeminiTtsDirect(
       }
 
       if (scope === "project_quota") {
-        putProjectOnCooldown(opts.settings, selected.id, nowMs(), safeMsg, ttsErr.retryAfterSec);
+        const cd = putProjectOnCooldown(opts.settings, selected.id, nowMs(), safeMsg, ttsErr.retryAfterSec);
+        const selectedGroup = projectQuotaGroupKey(selected);
+        for (const p of cd.projects) {
+          if (projectQuotaGroupKey(p) === selectedGroup) {
+            triedProjectIds.add(p.id);
+          }
+        }
         triedProjectIds.add(selected.id);
         continue;
       }
 
-      if (scope === "account_or_model" || scope === "rate_limit") {
-        if (ttsErr.retryAfterSec) {
-          rateLimiter.applyGlobalCooldown(nowMs(), ttsErr.retryAfterSec);
+      if (scope === "rate_limit") {
+        const currentProjects = releaseExpiredCooldowns(opts.settings, nowMs());
+        const selectedGroup = projectQuotaGroupKey(selected);
+        const excludeCurrent = new Set(triedProjectIds);
+        for (const p of currentProjects) {
+          if (projectQuotaGroupKey(p) === selectedGroup) {
+            excludeCurrent.add(p.id);
+          }
+        }
+        const alt = selectAvailableProject(currentProjects, nowMs(), {
+          excludeIds: excludeCurrent,
+        });
+        putProjectOnRateLimitCooldown(opts.settings, selected.id, nowMs(), safeMsg, ttsErr.retryAfterSec);
+        if (alt) {
+          for (const id of excludeCurrent) triedProjectIds.add(id);
+          continue;
         }
         throw new TtsError(ttsErr.code, safeMsg, ttsErr.status, ttsErr.retryAfterSec, scope);
       }

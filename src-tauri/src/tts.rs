@@ -83,11 +83,24 @@ fn parse_retry_after_sec(header_val: Option<&str>, body: &Value) -> Option<u64> 
     None
 }
 
+/// Strips `http://...` and `https://...` URLs so boilerplate help links like
+/// `https://ai.dev/usage?tab=rate-limit` or `.../docs/rate-limits` never trigger false rate-limit matches.
+fn strip_urls(s: &str) -> String {
+    s.split_whitespace()
+        .filter(|tok| {
+            let clean = tok.trim_matches(|c: char| c == '(' || c == ')' || c == '[' || c == ']' || c == '<' || c == '>');
+            !clean.starts_with("http://") && !clean.starts_with("https://")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Collects lowercased reason/violation strings from Google API error responses for scope classification.
 fn collect_error_signals(body: &Value, msg: &str) -> String {
     let mut parts = Vec::new();
-    if !msg.is_empty() {
-        parts.push(msg.to_lowercase());
+    let msg_no_urls = strip_urls(msg);
+    if !msg_no_urls.is_empty() {
+        parts.push(msg_no_urls.to_lowercase());
     }
     if let Some(st) = body.pointer("/error/status").and_then(Value::as_str) {
         parts.push(st.to_lowercase());
@@ -106,7 +119,7 @@ fn collect_error_signals(body: &Value, msg: &str) -> String {
                         parts.push(qm.to_lowercase());
                     }
                     if let Some(desc) = v.get("description").and_then(Value::as_str) {
-                        parts.push(desc.to_lowercase());
+                        parts.push(strip_urls(desc).to_lowercase());
                     }
                 }
             }
@@ -148,11 +161,18 @@ fn classify_http_error(status: u16, body: &Value, msg: &str, retry_after_sec: Op
                 || sig.contains("api_key_expired")
                 || sig.contains("api_key_revoked")
                 || sig.contains("api_key_service_blocked")
+                || sig.contains("api_key_http_referrer_blocked")
+                || sig.contains("api_key_ip_address_blocked")
                 || sig.contains("service_disabled")
+                || sig.contains("access_not_configured")
                 || sig.contains("consumer_suspended")
+                || sig.contains("consumer_invalid")
+                || sig.contains("project_deleted")
+                || sig.contains("project_invalid")
                 || sig.contains("api key not valid")
                 || sig.contains("api key expired")
-                || sig.contains("has not been used in project");
+                || sig.contains("has not been used in project")
+                || sig.contains("caller does not have permission");
             let scope = if is_global {
                 "account_or_model"
             } else if is_local_key {
@@ -170,16 +190,34 @@ fn classify_http_error(status: u16, body: &Value, msg: &str, retry_after_sec: Op
             )
         }
         429 => {
+            // Note: Do NOT match bare "global" because Google's QuotaFailure descriptions routinely
+            // contain "in location 'global'" (the standard Gemini endpoint region) for per-project quotas.
             let is_global = sig.contains("organization")
-                || sig.contains("account")
+                || sig.contains("org_policy")
+                || sig.contains("account_suspended")
+                || sig.contains("account_quota")
+                || sig.contains("account quota")
                 || sig.contains("model_overloaded")
                 || sig.contains("model overloaded")
-                || sig.contains("global")
-                || sig.contains("capacity");
-            // Check per-minute / per-second rate limits (RPM/TPM/RPS) BEFORE per-project quota,
+                || sig.contains("service overloaded")
+                || sig.contains("server overloaded")
+                || sig.contains("capacity")
+                || sig.contains("global_quota")
+                || sig.contains("global quota");
+            // Explicit daily or zero-limit allowance on this project must always trigger project rotation
+            // with progressive cooldown, even if the message also mentions requests/rates.
+            let is_daily_or_zero_quota = !is_global
+                && (sig.contains("perday")
+                    || sig.contains("per_day")
+                    || sig.contains("per day")
+                    || sig.contains("daily")
+                    || sig.contains("limit: 0")
+                    || sig.contains("limit=0"));
+            // Check per-minute / per-second rate limits (RPM/TPM/RPS) before general project quota,
             // because Google's RPM quota IDs such as `GenerateRequestsPerMinutePerProjectPerModel`
             // also contain `PerProject`.
             let is_rate_limit = !is_global
+                && !is_daily_or_zero_quota
                 && (sig.contains("rate_limit")
                     || sig.contains("rate limit")
                     || sig.contains("per minute")
@@ -190,23 +228,17 @@ fn classify_http_error(status: u16, body: &Value, msg: &str, retry_after_sec: Op
                     || sig.contains("per_second")
                     || sig.contains("rpm")
                     || sig.contains("tpm")
-                    || sig.contains("rps"));
-            let is_project_quota = !is_global
-                && !is_rate_limit
-                && (sig.contains("perproject")
-                    || sig.contains("per_project")
-                    || sig.contains("per project")
-                    || (sig.contains("perday") && sig.contains("project"))
-                    || (sig.contains("daily") && sig.contains("project")));
+                    || sig.contains("rps")
+                    || sig.contains("too many requests"));
+            // In Gemini Developer API (AI Studio), API keys belong to Google Cloud Projects and
+            // HTTP 429 RESOURCE_EXHAUSTED responses (including `/v1beta/interactions` responses without
+            // detailed violation arrays) represent project-level quota exhaustion unless marked global above.
             let scope = if is_global {
                 "account_or_model"
             } else if is_rate_limit {
                 "rate_limit"
-            } else if is_project_quota {
-                "project_quota"
             } else {
-                // Conservative default: ambiguous 429 pauses the whole queue instead of rotating around it.
-                "account_or_model"
+                "project_quota"
             };
             fail(
                 "quota",
@@ -338,10 +370,11 @@ pub async fn gemini_tts_check_key(
     }
     let key_name = secret_name.unwrap_or_else(|| "gemini_api_key".to_string());
     let key = secrets::read(&key_name)
-        .map_err(|e| fail("unknown", format!("Keychain error: {e}"), None, None, None))?
+        .map_err(|e| fail("auth", format!("Keychain error: {e}"), None, None, Some("project_auth")))?
         .ok_or_else(|| fail("no_key", "No Gemini API key saved for this project", None, None, Some("project_auth")))?;
 
     let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| fail("unknown", e.to_string(), None, None, None))?;
@@ -411,11 +444,12 @@ pub async fn gemini_tts(
 
     let key_name = secret_name.unwrap_or_else(|| "gemini_api_key".to_string());
     let key = secrets::read(&key_name)
-        .map_err(|e| fail("unknown", format!("Keychain error: {e}"), None, None, None))?
+        .map_err(|e| fail("auth", format!("Keychain error: {e}"), None, None, Some("project_auth")))?
         .ok_or_else(|| fail("no_key", "No Gemini API key saved", None, None, Some("project_auth")))?;
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| fail("unknown", e.to_string(), None, None, None))?;
 
@@ -458,12 +492,12 @@ pub async fn gemini_tts(
             }
         }
         let b64 = extract_audio_base64(&value)
-            .ok_or_else(|| fail("empty", "Gemini TTS returned no audio data", Some(status), None, None))?;
+            .ok_or_else(|| fail("empty", "Gemini TTS returned no audio data", Some(status), None, Some("line_error")))?;
         let bytes = STANDARD
             .decode(b64.trim())
-            .map_err(|e| fail("unknown", format!("Failed to decode TTS base64 audio: {e}"), Some(status), None, None))?;
+            .map_err(|e| fail("unknown", format!("Failed to decode TTS base64 audio: {e}"), Some(status), None, Some("line_error")))?;
         if bytes.is_empty() {
-            return Err(fail("empty", "Decoded TTS audio is empty", Some(status), None, None));
+            return Err(fail("empty", "Decoded TTS audio is empty", Some(status), None, Some("line_error")));
         }
         return Ok(bytes);
     }
@@ -543,18 +577,39 @@ mod tests {
         let project_429 = json!({
             "error": {
                 "details": [{
-                    "violations": [{ "quotaId": "GenerateRequestsPerDayPerProjectPerModel" }]
+                    "violations": [{
+                        "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+                        "description": "Quota exceeded for consumer 'project_number:123' in location 'global'."
+                    }]
                 }]
             }
         });
         assert_eq!(
-            classify_http_error(429, &project_429, "Quota exceeded", Some(3600)).error_scope,
+            classify_http_error(
+                429,
+                &project_429,
+                "You exceeded your current quota, please check your plan and billing details. Head to: https://ai.dev/usage?tab=rate-limit",
+                Some(3600)
+            )
+            .error_scope,
             Some("project_quota")
         );
 
-        let ambiguous_429 = json!({ "error": { "message": "Resource exhausted" } });
+        let interactions_429 = json!({
+            "error": {
+                "code": 429,
+                "message": "Resource has been exhausted (e.g. check quota).",
+                "status": "RESOURCE_EXHAUSTED"
+            }
+        });
         assert_eq!(
-            classify_http_error(429, &ambiguous_429, "Resource exhausted", None).error_scope,
+            classify_http_error(429, &interactions_429, "Resource has been exhausted (e.g. check quota).", None).error_scope,
+            Some("project_quota")
+        );
+
+        let overloaded_429 = json!({ "error": { "message": "Model overloaded, please try again later" } });
+        assert_eq!(
+            classify_http_error(429, &overloaded_429, "Model overloaded, please try again later", Some(15)).error_scope,
             Some("account_or_model")
         );
     }

@@ -50,6 +50,32 @@ export function resolveVoiceForLine(line: AnalysisLine, manifest: AudioManifest)
   return v && isVoiceConfigured(v) ? v : null;
 }
 
+/**
+ * Races an in-flight async operation (such as a Tauri IPC TTS HTTP request) against an `AbortSignal`
+ * so Stop / Pause / unmount immediately releases the caller instead of waiting for a network timeout.
+ */
+export function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(new TtsCancelled());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new TtsCancelled());
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 export interface SynthesizeLineOptions {
   dir: string;
   analysis: Analysis;
@@ -131,23 +157,29 @@ export async function synthesizeLine(opts: SynthesizeLineOptions): Promise<Synth
       throw new PiperError("not_installed", "Local Piper engine is not installed or unavailable.");
     }
     const piperModelId = voice.piperModelId!.trim();
-    wavBytes = await opts.piper.synthesize({
-      modelId: piperModelId,
-      text: line.text.trim(),
-      speed: normalizePiperSpeed(voice.piperSpeed),
-    });
+    wavBytes = await raceWithAbort(
+      opts.piper.synthesize({
+        modelId: piperModelId,
+        text: line.text.trim(),
+        speed: normalizePiperSpeed(voice.piperSpeed),
+      }),
+      opts.signal,
+    );
     entryModel = "piper";
     entryVoiceName = piperModelId;
   } else {
     const style = buildSpeechStyle(line, voice);
-    wavBytes = await opts.transport.synthesize({
-      model,
-      text: line.text.trim(),
-      voice: voice.voiceName.trim(),
-      style: style || undefined,
-      sampleRate,
-      secretName: opts.secretName,
-    });
+    wavBytes = await raceWithAbort(
+      opts.transport.synthesize({
+        model,
+        text: line.text.trim(),
+        voice: voice.voiceName.trim(),
+        style: style || undefined,
+        sampleRate,
+        secretName: opts.secretName,
+      }),
+      opts.signal,
+    );
     entryModel = model;
     entryVoiceName = voice.voiceName.trim();
   }

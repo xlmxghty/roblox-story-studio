@@ -1,13 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { AnalysisBuilder } from "../src/core/analysis/builder";
-import { createDefaultAudioManifest } from "../src/core/audio/engine";
+import { createDefaultAudioManifest, raceWithAbort } from "../src/core/audio/engine";
 import {
   ADAPTIVE_QUOTA_COOLDOWN_MINUTES,
   addGeminiProject,
   checkGeminiProject,
   GEMINI_PROJECTS_SETTINGS_KEY,
+  GEMINI_RATE_STATE_SETTINGS_KEY,
   GlobalGeminiRateLimiter,
   loadGeminiProjects,
+  MAX_GLOBAL_COOLDOWN_SEC,
   migrateLegacyGeminiKey,
   putProjectOnCooldown,
   releaseExpiredCooldowns,
@@ -17,7 +19,15 @@ import {
   selectAvailableProject,
   updateGeminiProject,
 } from "../src/core/audio/geminiProjects";
-import { normalizeRecoveredQueue, runAudioQueue, synthesizeGeminiTtsDirect } from "../src/core/audio/queue";
+import {
+  clearTtsDiagnostics,
+  getRecentTtsDiagnostics,
+  isProjectQueueActive,
+  normalizeRecoveredQueue,
+  runAudioQueue,
+  synthesizeGeminiTtsDirect,
+  type TtsQueueDiagnosticEvent,
+} from "../src/core/audio/queue";
 import { TtsError } from "../src/core/audio/types";
 import { encodePcmToWav } from "../src/core/audio/wav";
 import { join } from "../src/core/fs";
@@ -705,5 +715,349 @@ describe("Gemini API projects manager, global rate limiter, and persistent TTS q
     const afterReopen = await migrateLegacyGeminiKey(p.secrets, p.settings);
     expect(afterReopen).toHaveLength(0);
     expect(await p.secrets.has("gemini_api_key")).toBe(true);
+  });
+
+  it("R1-R4: voices multiple lines, switches project on first quota/RPM error (including untagged Interactions 429 & multi-hour Retry-After), retries exact line, continues queue, and leaves zero global locks", async () => {
+    clearTtsDiagnostics();
+    const { p, repo, proj, analysis, manifest, lineIds } = await seedStory(3);
+    const key1 = "AIzaSyRegressionFirstKey111111";
+    const key2 = "AIzaSyRegressionSecondKey22222";
+    const key3 = "AIzaSyRegressionThirdKey333333";
+    const p1 = await addGeminiProject(p.secrets, p.settings, { name: "Studio Project 1", apiKey: key1 });
+    const p2 = await addGeminiProject(p.secrets, p.settings, { name: "Studio Project 2", apiKey: key2 });
+    const p3 = await addGeminiProject(p.secrets, p.settings, { name: "Studio Project 3", apiKey: key3 });
+    saveRateLimitConfig(p.settings, { maxRequestsPerMinute: 60, minIntervalSec: 0 });
+
+    // Pre-poison localStorage with a stale 10-hour globalCooldownUntilMs from an older build -> must self-heal!
+    const clock = makeVirtualClock();
+    p.settings.set(
+      GEMINI_RATE_STATE_SETTINGS_KEY,
+      JSON.stringify({
+        recentRequestTimestampsMs: [],
+        lastRequestAtMs: null,
+        globalCooldownUntilMs: clock.nowMs() + 10 * 3600 * 1000,
+      }),
+    );
+
+    // Line 1 attempt 1 (P1): realistic Interactions API 429 WITHOUT errorScope and WITH a 10-hour Retry-After (36000s)
+    //   + boilerplate Google help URL containing `?tab=rate-limit` -> must classify as `project_quota`, NOT poison global limiter!
+    // Line 1 attempt 2 (P2): RPM 429 (`rate_limit`) while P3 is available -> must switch immediately to P3 with short cooldown (consecutiveQuotaHits stays 0)!
+    // Line 1 attempt 3 (P3): succeeds!
+    // Line 2 (P3): succeeds!
+    // Line 3 (P3): succeeds!
+    p.ttsAnswers.push(
+      new TtsError(
+        "quota",
+        "You exceeded your current quota, please check your plan and billing details. Head to: https://ai.dev/usage?tab=rate-limit",
+        429,
+        36_000,
+      ),
+      new TtsError("quota", "GenerateRequestsPerMinutePerProjectPerModel exceeded", 429, 45, "rate_limit"),
+      fakeWav(0.6),
+      fakeWav(0.7),
+      fakeWav(0.8),
+    );
+
+    const diagnostics: TtsQueueDiagnosticEvent[] = [];
+    const res = await runAudioQueue({
+      dir: proj.dir,
+      analysis,
+      manifest,
+      repo,
+      fs: nodeFs,
+      settings: p.settings,
+      secrets: p.secrets,
+      transport: p.tts,
+      mode: "missing_or_stale",
+      nowMs: clock.nowMs,
+      sleep: clock.sleep,
+      onDiagnostic: (ev) => diagnostics.push(ev),
+    });
+
+    expect(res.state.status).toBe("completed");
+    expect(res.state.completedLineIds).toEqual(lineIds);
+    expect(res.state.pendingLineIds).toHaveLength(0);
+    expect(Object.keys(res.state.failedLines)).toHaveLength(0);
+    expect(isProjectQueueActive(proj.dir)).toBe(false);
+
+    // Exact call sequence: Line 1 retried with identical text across P1 -> P2 -> P3, then Lines 2 & 3 on P3
+    expect(p.ttsCalls.map((c) => ({ secret: c.secretName, text: c.text }))).toEqual([
+      { secret: p1.secretName, text: "Реплика номер 1" },
+      { secret: p2.secretName, text: "Реплика номер 1" },
+      { secret: p3.secretName, text: "Реплика номер 1" },
+      { secret: p3.secretName, text: "Реплика номер 2" },
+      { secret: p3.secretName, text: "Реплика номер 3" },
+    ]);
+
+    // Never slept for 10 hours! Self-healed stale globalCooldownUntilMs was clamped to <= MAX_GLOBAL_COOLDOWN_SEC
+    expect(clock.sleeps.every((ms) => ms <= MAX_GLOBAL_COOLDOWN_SEC * 1000)).toBe(true);
+    const limiterAfter = new GlobalGeminiRateLimiter(p.settings);
+    expect(limiterAfter.getNextAllowedAtMs(clock.nowMs()) - clock.nowMs()).toBe(0);
+
+    // P1 got 10-hour project-only quota cooldown (consecutiveQuotaHits = 1); P2 got 45s rate_limited cooldown (consecutiveQuotaHits = 0!)
+    const projectsAfter = loadGeminiProjects(p.settings);
+    const p1After = projectsAfter.find((x) => x.id === p1.id)!;
+    const p2After = projectsAfter.find((x) => x.id === p2.id)!;
+    const p3After = projectsAfter.find((x) => x.id === p3.id)!;
+    expect(p1After.status).toBe("quota_exhausted");
+    expect(p1After.consecutiveQuotaHits).toBe(1);
+    expect(p2After.status).toBe("rate_limited");
+    expect(p2After.consecutiveQuotaHits).toBe(0);
+    expect(p3After.status).toBe("available");
+    expect(p3After.successfulRequestsInCycle).toBe(3);
+
+    // Diagnostics recorded all 8 lifecycle milestones and leaked ZERO raw API keys
+    const diagTypes = new Set(diagnostics.map((d) => d.type));
+    expect(diagTypes.has("queue_started")).toBe(true);
+    expect(diagTypes.has("line_started")).toBe(true);
+    expect(diagTypes.has("project_selected")).toBe(true);
+    expect(diagTypes.has("request_error")).toBe(true);
+    expect(diagTypes.has("project_switched")).toBe(true);
+    expect(diagTypes.has("line_retry")).toBe(true);
+    expect(diagTypes.has("wav_saved")).toBe(true);
+    expect(diagTypes.has("queue_finished")).toBe(true);
+
+    const serializedDiag = JSON.stringify(getRecentTtsDiagnostics());
+    expect(serializedDiag).not.toContain(key1);
+    expect(serializedDiag).not.toContain(key2);
+    expect(serializedDiag).not.toContain(key3);
+  });
+
+  it("R5-R7: finishes with clear all_projects_cooldown error when all projects are exhausted, allows re-running after error, and never re-generates completed WAVs", async () => {
+    const { p, repo, proj, analysis, manifest, lineIds } = await seedStory(3);
+    const p1 = await addGeminiProject(p.secrets, p.settings, { name: "Exhausted 1", apiKey: "AIzaSyExhOne11111111111111111" });
+    const p2 = await addGeminiProject(p.secrets, p.settings, { name: "Exhausted 2", apiKey: "AIzaSyExhTwo22222222222222222" });
+    saveRateLimitConfig(p.settings, { maxRequestsPerMinute: 60, minIntervalSec: 0 });
+    const clock = makeVirtualClock();
+
+    // Line 1 succeeds on P1; Line 2 hits quota on P1 -> rotates to P2 -> P2 also hits quota -> all projects exhausted!
+    p.ttsAnswers.push(
+      fakeWav(0.5),
+      new TtsError("quota", "Resource has been exhausted (e.g. check quota).", 429),
+      new TtsError("quota", "Resource has been exhausted on P2.", 429),
+    );
+
+    const r1 = await runAudioQueue({
+      dir: proj.dir,
+      analysis,
+      manifest,
+      repo,
+      fs: nodeFs,
+      settings: p.settings,
+      secrets: p.secrets,
+      transport: p.tts,
+      mode: "missing_or_stale",
+      nowMs: clock.nowMs,
+      sleep: clock.sleep,
+    });
+
+    expect(r1.state.status).toBe("paused");
+    expect(r1.state.pauseCode).toBe("all_projects_cooldown");
+    expect(r1.state.pauseReason).toContain("Resource has been exhausted on P2");
+    expect(r1.state.completedLineIds).toEqual([lineIds[0]]);
+    expect(r1.state.pendingLineIds).toEqual([lineIds[1], lineIds[2]]);
+    expect(isProjectQueueActive(proj.dir)).toBe(false);
+
+    // User adds a fresh Project 3 and re-runs the queue -> Line 1 WAV is NOT regenerated, Lines 2 & 3 succeed!
+    const p3 = await addGeminiProject(p.secrets, p.settings, { name: "Fresh 3", apiKey: "AIzaSyFreshThree3333333333333" });
+    p.ttsAnswers.push(fakeWav(0.6), fakeWav(0.7));
+
+    const r2 = await runAudioQueue({
+      dir: proj.dir,
+      analysis,
+      manifest: r1.manifest,
+      repo,
+      fs: nodeFs,
+      settings: p.settings,
+      secrets: p.secrets,
+      transport: p.tts,
+      mode: "missing_or_stale",
+      nowMs: clock.nowMs,
+      sleep: clock.sleep,
+    });
+
+    expect(r2.state.status).toBe("completed");
+    expect(r2.state.completedLineIds).toEqual([lineIds[1], lineIds[2]]);
+    // Total calls: 3 from first run + ONLY 2 from second run (Line 1 was skipped as already fresh!)
+    expect(p.ttsCalls).toHaveLength(5);
+    expect(p.ttsCalls.slice(3).map((c) => ({ secret: c.secretName, text: c.text }))).toEqual([
+      { secret: p3.secretName, text: "Реплика номер 2" },
+      { secret: p3.secretName, text: "Реплика номер 3" },
+    ]);
+    // Verify P1 and P2 were untouched on second run
+    expect(p.ttsCalls.slice(3).some((c) => c.secretName === p1.secretName || c.secretName === p2.secretName)).toBe(false);
+  });
+
+  it("R8: line-specific errors (bad_request, empty audio, corrupt WAV) do NOT trigger project rotation and let remaining lines finish", async () => {
+    const { p, repo, proj, analysis, manifest, lineIds } = await seedStory(4);
+    const p1 = await addGeminiProject(p.secrets, p.settings, { name: "Healthy P1", apiKey: "AIzaSyHealthyOne1111111111111" });
+    const p2 = await addGeminiProject(p.secrets, p.settings, { name: "Backup P2", apiKey: "AIzaSyBackupTwo22222222222222" });
+    saveRateLimitConfig(p.settings, { maxRequestsPerMinute: 60, minIntervalSec: 0 });
+    const clock = makeVirtualClock();
+
+    // Line 1: HTTP 400 bad_request
+    // Line 2: empty audio response (`code = "empty"`, no errorScope)
+    // Line 3: corrupt non-WAV bytes (`parseWav` throws WavFormatError)
+    // Line 4: valid WAV -> must succeed on P1 without ever touching Backup P2!
+    p.ttsAnswers.push(
+      new TtsError("bad_request", "Unsupported characters in line 1", 400),
+      new TtsError("empty", "Gemini TTS returned no audio data", 200),
+      new Uint8Array([1, 2, 3, 4]),
+      fakeWav(0.9),
+    );
+
+    const res = await runAudioQueue({
+      dir: proj.dir,
+      analysis,
+      manifest,
+      repo,
+      fs: nodeFs,
+      settings: p.settings,
+      secrets: p.secrets,
+      transport: p.tts,
+      mode: "missing_or_stale",
+      nowMs: clock.nowMs,
+      sleep: clock.sleep,
+    });
+
+    expect(res.state.status).toBe("completed");
+    expect(res.state.completedLineIds).toEqual([lineIds[3]]);
+    expect(Object.keys(res.state.failedLines)).toEqual([lineIds[0]!, lineIds[1]!, lineIds[2]!]);
+    // Zero key rotation! All 4 single attempts stayed on P1; Backup P2 was never called
+    expect(p.ttsCalls).toHaveLength(4);
+    expect(p.ttsCalls.every((c) => c.secretName === p1.secretName)).toBe(true);
+    expect(p.ttsCalls.some((c) => c.secretName === p2.secretName)).toBe(false);
+    const p1After = loadGeminiProjects(p.settings).find((x) => x.id === p1.id)!;
+    expect(p1After.status).toBe("available");
+    expect(p1After.cooldownUntil).toBeUndefined();
+    expect(isProjectQueueActive(proj.dir)).toBe(false);
+  });
+
+  it("R9: aborting or pausing an in-flight synthesis request immediately releases all locks and leaves queue cleanly restartable", async () => {
+    const { p, repo, proj, analysis, manifest, lineIds } = await seedStory(2);
+    await addGeminiProject(p.secrets, p.settings, { name: "Abort P1", apiKey: "AIzaSyAbortTest11111111111111" });
+    saveRateLimitConfig(p.settings, { maxRequestsPerMinute: 60, minIntervalSec: 0 });
+    const clock = makeVirtualClock();
+
+    // Simulate a stalled network request that never resolves on its own
+    let notifyStalledStarted!: () => void;
+    const stalledStarted = new Promise<void>((resolve) => {
+      notifyStalledStarted = resolve;
+    });
+    let stallFirstAttempt = true;
+    p.tts = {
+      async synthesize(req) {
+        p.ttsCalls.push(req);
+        if (stallFirstAttempt) {
+          notifyStalledStarted();
+          return new Promise<Uint8Array>(() => {
+            /* intentionally never resolves */
+          });
+        }
+        return fakeWav(0.5);
+      },
+    };
+
+    // 1. User Pause while HTTP request is stalled in flight -> must resolve immediately as `paused` (`user_paused`)!
+    const pauseCtrl = new AbortController();
+    let pausedFlag = false;
+    const pausedRunPromise = runAudioQueue({
+      dir: proj.dir,
+      analysis,
+      manifest,
+      repo,
+      fs: nodeFs,
+      settings: p.settings,
+      secrets: p.secrets,
+      transport: p.tts,
+      mode: "missing_or_stale",
+      control: {
+        isPaused: () => pausedFlag,
+        isStopped: () => false,
+        signal: pauseCtrl.signal,
+      },
+      nowMs: clock.nowMs,
+      sleep: clock.sleep,
+    });
+
+    await stalledStarted;
+    expect(isProjectQueueActive(proj.dir)).toBe(true);
+    pausedFlag = true;
+    pauseCtrl.abort();
+
+    const pausedRes = await pausedRunPromise;
+    expect(pausedRes.state.status).toBe("paused");
+    expect(pausedRes.state.pauseCode).toBe("user_paused");
+    expect(isProjectQueueActive(proj.dir)).toBe(false);
+
+    // 2. Resume after abort/pause -> voices both lines cleanly without any lingering lock!
+    stallFirstAttempt = false;
+    const resumedRes = await runAudioQueue({
+      dir: proj.dir,
+      analysis,
+      manifest: pausedRes.manifest,
+      repo,
+      fs: nodeFs,
+      settings: p.settings,
+      secrets: p.secrets,
+      transport: p.tts,
+      resumeState: pausedRes.state,
+      nowMs: clock.nowMs,
+      sleep: clock.sleep,
+    });
+    expect(resumedRes.state.status).toBe("completed");
+    expect(resumedRes.state.completedLineIds).toEqual(lineIds);
+    expect(isProjectQueueActive(proj.dir)).toBe(false);
+  });
+
+  it("R10: handles pre-aborted raceWithAbort without unhandled rejections and performs backoff instead of false rotation when sibling keys share one googleProjectId on rate_limit", async () => {
+    // 1. Pre-aborted signal passed to raceWithAbort with a background rejecting promise -> zero unhandledrejection
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const lateReject = new Promise<Uint8Array>((_resolve, reject) => {
+      setTimeout(() => reject(new Error("late background rejection")), 5);
+    });
+    await expect(raceWithAbort(lateReject, preAborted.signal)).rejects.toThrow("cancelled");
+    await new Promise((r) => setTimeout(r, 15));
+
+    // 2. Two keys sharing the SAME googleProjectId hit RPM 429 (`rate_limit`) with no 2nd Google Cloud Project:
+    //    must NOT mistake sibling Key B for an independent fallback project; must wait Retry-After and succeed!
+    const { p, repo, proj, analysis, manifest, lineIds } = await seedStory(1);
+    const kA = await addGeminiProject(p.secrets, p.settings, {
+      name: "Shared Key A",
+      googleProjectId: "same-gcp-proj",
+      apiKey: "AIzaSySharedA11111111111111111",
+    });
+    await addGeminiProject(p.secrets, p.settings, {
+      name: "Shared Key B",
+      googleProjectId: "same-gcp-proj",
+      apiKey: "AIzaSySharedB22222222222222222",
+    });
+    saveRateLimitConfig(p.settings, { maxRequestsPerMinute: 60, minIntervalSec: 0 });
+    const clock = makeVirtualClock();
+
+    p.ttsAnswers.push(
+      new TtsError("quota", "RPM limit on shared GCP project", 429, 25, "rate_limit"),
+      fakeWav(0.6),
+    );
+
+    const res = await runAudioQueue({
+      dir: proj.dir,
+      analysis,
+      manifest,
+      repo,
+      fs: nodeFs,
+      settings: p.settings,
+      secrets: p.secrets,
+      transport: p.tts,
+      mode: "missing_or_stale",
+      nowMs: clock.nowMs,
+      sleep: clock.sleep,
+    });
+
+    expect(res.state.status).toBe("completed");
+    expect(res.state.completedLineIds).toEqual(lineIds);
+    expect(clock.sleeps[0]).toBe(25_000);
+    expect(p.ttsCalls.map((c) => c.secretName)).toEqual([kA.secretName, kA.secretName]);
   });
 });

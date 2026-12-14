@@ -54,6 +54,17 @@ export const DEFAULT_GEMINI_RATE_LIMIT: GeminiRateLimitConfig = {
 };
 
 /**
+ * Maximum global cooldown (in seconds) that can be written into the shared `GlobalGeminiRateLimiter`.
+ * Multi-minute or multi-hour `Retry-After` delays belong on per-project `cooldownUntil`, never on the
+ * global rate limiter — otherwise one exhausted project's daily reset timer would freeze the whole app.
+ */
+export const MAX_GLOBAL_COOLDOWN_SEC = 120;
+
+/** Default short per-project cooldown (seconds) when a project hits an RPM/TPM rate limit without Retry-After. */
+export const DEFAULT_PROJECT_RATE_LIMIT_COOLDOWN_SEC = 60;
+export const MAX_PROJECT_RATE_LIMIT_COOLDOWN_SEC = 300;
+
+/**
  * Progressive adaptive cooldown durations (in minutes) applied after consecutive confirmed
  * per-project quota (HTTP 429 `project_quota`) responses: 15 → 30 → 60 → 120 → 240 min.
  */
@@ -158,17 +169,26 @@ export function loadGeminiProjects(settings: AppSettings): GeminiApiProject[] {
         typeof p.successfulRequestsInCycle === "number" && Number.isFinite(p.successfulRequestsInCycle)
           ? Math.max(0, Math.floor(p.successfulRequestsInCycle))
           : 0;
-      // Safe migration from the removed artificial 10-request / 24h cap:
-      // previously, hitting the 10-request cap set `status: "quota_exhausted"` and `cooldownUntil`
-      // with NO `lastError` and `consecutiveQuotaHits === 0`. Clear that stale artificial cooldown
-      // on load so healthy projects are never left locked after upgrading.
+      // Safe migration from the removed artificial 10-request / 24h cap AND recovery from
+      // orphaned quota/rate-limit states saved without `cooldownUntil` (which would otherwise
+      // never expire in `releaseExpiredCooldowns`).
       const isLegacyArtificialCap =
         p.status === "quota_exhausted" && Boolean(p.cooldownUntil) && !p.lastError && consecutiveQuotaHits === 0;
+      const isOrphanedQuotaWithoutCooldown =
+        (p.status === "quota_exhausted" || p.status === "rate_limited") && !p.cooldownUntil;
       return {
         ...p,
         successfulRequestsInCycle,
         consecutiveQuotaHits,
-        status: isLegacyArtificialCap ? (p.enabled ? "available" : "disabled") : p.status,
+        status: isLegacyArtificialCap
+          ? p.enabled
+            ? "available"
+            : "disabled"
+          : isOrphanedQuotaWithoutCooldown
+            ? p.enabled
+              ? "needs_check"
+              : "disabled"
+            : p.status,
         cooldownUntil: isLegacyArtificialCap ? undefined : p.cooldownUntil,
       };
     });
@@ -381,6 +401,32 @@ export function putProjectOnCooldown(
 }
 
 /**
+ * Places a project (and any sibling keys sharing `googleProjectId`) on a short temporary
+ * RPM/TPM cooldown (`status: "rate_limited"`) WITHOUT escalating `consecutiveQuotaHits`
+ * (which is reserved strictly for daily/project quota 15 → 30 → 60 → 120 → 240 min cooldowns).
+ */
+export function putProjectOnRateLimitCooldown(
+  settings: AppSettings,
+  projectId: string,
+  nowMs: number,
+  reason: string,
+  retryAfterSec?: number,
+): { projects: GeminiApiProject[]; cooldownUntil: string; cooldownSec: number } {
+  const rawSec =
+    typeof retryAfterSec === "number" && Number.isFinite(retryAfterSec) && retryAfterSec > 0
+      ? Math.ceil(retryAfterSec)
+      : DEFAULT_PROJECT_RATE_LIMIT_COOLDOWN_SEC;
+  const sec = Math.max(5, Math.min(MAX_PROJECT_RATE_LIMIT_COOLDOWN_SEC, rawSec));
+  const cooldownUntil = new Date(nowMs + sec * 1000).toISOString();
+  const projects = applyProjectGroupQuotaState(settings, projectId, (p) => ({
+    status: p.enabled ? "rate_limited" : "disabled",
+    cooldownUntil,
+    lastError: sanitizeLogText(reason),
+  }));
+  return { projects, cooldownUntil, cooldownSec: sec };
+}
+
+/**
  * Automatically returns projects whose cooldown has expired back to the available pool without
  * sending any dummy/test API calls. Preserves `consecutiveQuotaHits` until a real TTS request succeeds
  * so repeated quota failures continue escalating cleanly (`15 → 30 → 60 → 120 → 240` min).
@@ -449,10 +495,17 @@ export async function checkGeminiProject(
     if (ttsErr.code === "auth" || ttsErr.code === "no_key") {
       nextStatus = ttsErr.errorScope === "account_or_model" ? "unavailable" : "auth_error";
     } else if (ttsErr.code === "quota") {
-      nextStatus = ttsErr.errorScope === "rate_limit" ? "rate_limited" : "quota_exhausted";
-      if (ttsErr.retryAfterSec) {
-        cooldownUntil = new Date(Date.parse(ts) + ttsErr.retryAfterSec * 1000).toISOString();
-      }
+      const isRpm = ttsErr.errorScope === "rate_limit";
+      nextStatus = isRpm ? "rate_limited" : "quota_exhausted";
+      const fallbackSec = isRpm ? DEFAULT_PROJECT_RATE_LIMIT_COOLDOWN_SEC : ADAPTIVE_QUOTA_COOLDOWN_MINUTES[0] * 60;
+      const delaySec =
+        typeof ttsErr.retryAfterSec === "number" && Number.isFinite(ttsErr.retryAfterSec) && ttsErr.retryAfterSec > 0
+          ? Math.ceil(ttsErr.retryAfterSec)
+          : fallbackSec;
+      cooldownUntil = new Date(Date.parse(ts) + delaySec * 1000).toISOString();
+    } else if (ttsErr.code === "network" || ttsErr.code === "server") {
+      // Never permanently mark a project unavailable due to a transient offline/5xx check error.
+      nextStatus = target.status === "available" ? "available" : "needs_check";
     }
     const updatedList = updateGeminiProject(settings, projectId, {
       status: target.enabled ? nextStatus : "disabled",
@@ -542,17 +595,23 @@ export class GlobalGeminiRateLimiter {
     }
     try {
       const parsed = JSON.parse(raw) as Partial<GeminiRateLimiterState>;
+      const maxCooldownMs = MAX_GLOBAL_COOLDOWN_SEC * 1000;
       const recent = Array.isArray(parsed.recentRequestTimestampsMs)
-        ? parsed.recentRequestTimestampsMs.filter((t) => typeof t === "number" && Number.isFinite(t) && nowMs - t < 60_000)
+        ? parsed.recentRequestTimestampsMs.filter(
+            (t) => typeof t === "number" && Number.isFinite(t) && t <= nowMs && nowMs - t < 60_000,
+          )
         : [];
-      const last = typeof parsed.lastRequestAtMs === "number" && Number.isFinite(parsed.lastRequestAtMs)
-        ? parsed.lastRequestAtMs
-        : null;
+      const last =
+        typeof parsed.lastRequestAtMs === "number" &&
+        Number.isFinite(parsed.lastRequestAtMs) &&
+        parsed.lastRequestAtMs <= nowMs
+          ? parsed.lastRequestAtMs
+          : null;
       const cooldown =
         typeof parsed.globalCooldownUntilMs === "number" &&
         Number.isFinite(parsed.globalCooldownUntilMs) &&
         parsed.globalCooldownUntilMs > nowMs
-          ? parsed.globalCooldownUntilMs
+          ? Math.min(parsed.globalCooldownUntilMs, nowMs + maxCooldownMs)
           : null;
       return { recentRequestTimestampsMs: recent, lastRequestAtMs: last, globalCooldownUntilMs: cooldown };
     } catch {
@@ -596,10 +655,11 @@ export class GlobalGeminiRateLimiter {
     });
   }
 
-  /** Applies a server-provided Retry-After or backoff cooldown globally across all projects. */
+  /** Applies a bounded short server Retry-After or backoff cooldown globally (capped to MAX_GLOBAL_COOLDOWN_SEC). */
   applyGlobalCooldown(nowMs: number, delaySec: number): number {
     const state = this.loadState(nowMs);
-    const until = nowMs + Math.max(1, Math.ceil(delaySec)) * 1000;
+    const boundedSec = Math.max(1, Math.min(MAX_GLOBAL_COOLDOWN_SEC, Math.ceil(delaySec)));
+    const until = nowMs + boundedSec * 1000;
     const nextUntil = state.globalCooldownUntilMs ? Math.max(state.globalCooldownUntilMs, until) : until;
     this.saveState({
       ...state,
