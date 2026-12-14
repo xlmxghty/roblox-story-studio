@@ -40,6 +40,7 @@ export function buildPlanPrompt(params: StoryGenerationParams, budget: PacingBud
     `Story idea: ${params.idea.trim()}`,
     `Genre: ${genreText(params)}`,
     `Language: ${params.language === "ru" ? "Russian (ru)" : "English (en)"}`,
+    `Content mode: ${params.contentMode ?? "standard"}`,
     `Video format: ${params.format}`,
     `Target duration: ~${budget.targetDurationSec} seconds (~${budget.targetSpeechSec}s of speech).`,
     `Recommended scene count: ${budget.recommendedScenes} scenes (~${budget.wordsPerScene} words / ~${budget.linesPerScene} lines per scene).`,
@@ -82,6 +83,10 @@ export function buildBatchPrompt(opts: {
 
   parts.push(`Title: ${bible.title}`);
   parts.push(`Synopsis: ${bible.synopsis}`);
+  parts.push(`Genre: ${genreText(bible.params)} | Content mode: ${bible.params.contentMode ?? bible.contentMode ?? "standard"}`);
+  if (bible.params.notes?.trim()) {
+    parts.push(`Story concept & style guidelines (follow faithfully):\n${bible.params.notes.trim()}`);
+  }
 
   parts.push(
     "Characters (use exact names):\n" +

@@ -9,6 +9,11 @@ import {
   runChapterProduction,
 } from "../core/chapters/manager";
 import type { ChapterManifest } from "../core/chapters/types";
+import {
+  applyConceptSectionsToForm,
+  type ConceptSectionKey,
+  type StoryConceptDraft,
+} from "../core/generator/conceptAssistant";
 import { generateStoryPlan, generateStoryScript } from "../core/generator/engine";
 import { computeLongStoryBudget, computePacingBudget } from "../core/generator/pacing";
 import type {
@@ -22,6 +27,7 @@ import type {
   StoryGenre,
 } from "../core/generator/types";
 import type { ContentMode, Lang, ProjectSummary, VideoFormat } from "../core/types";
+import { ConceptAssistantPanel } from "./ConceptAssistantPanel";
 import { useApp } from "./context";
 import { Segmented } from "./Segmented";
 
@@ -133,6 +139,23 @@ export function GenerateStoryScreen(props: {
       // Long stories default to 16:9 as primary YouTube format while keeping 9:16 selectable
       setFormat("16:9");
       if (characterCount < 3) setCharacterCount(4);
+    }
+  }
+
+  function applyConceptSections(concept: StoryConceptDraft, sections: ConceptSectionKey[]) {
+    const next = applyConceptSectionsToForm(
+      { idea, genre, customGenre, characterCount, notes },
+      concept,
+      sections,
+      language,
+    );
+    setIdea(next.idea);
+    setGenre(next.genre);
+    setCustomGenre(next.customGenre);
+    setCharacterCount(next.characterCount);
+    setNotes(next.notes);
+    if (contentMode === "shorts_trailer") {
+      setContentMode("standard");
     }
   }
 
@@ -468,6 +491,25 @@ export function GenerateStoryScreen(props: {
               })}
             </div>
           </div>
+
+          {/* V5 Optional Gemini Story Concept Assistant */}
+          <ConceptAssistantPanel
+            form={{
+              idea,
+              genre,
+              customGenre,
+              characterCount,
+              includeNarrator,
+              notes,
+              contentMode,
+              durationMin,
+              language,
+              format,
+            }}
+            hasKey={hasKey}
+            onOpenSettings={props.onOpenSettings}
+            onApplySections={applyConceptSections}
+          />
 
           {contentMode === "shorts_trailer" ? (
             <div className="card panel" data-testid="shorts-setup-panel" style={{ marginTop: 12 }}>

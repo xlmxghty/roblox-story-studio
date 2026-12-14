@@ -392,9 +392,15 @@ function longPlanSystemPrompt(lang: StoryGenerationParams["language"], mode: "lo
 }
 
 function buildLongPlanPrompt(params: StoryGenerationParams, budget: LongStoryBudget): string {
+  const genreLine =
+    params.genre === "custom" && params.customGenre?.trim()
+      ? params.customGenre.trim()
+      : params.customGenre?.trim()
+        ? `${params.genre} (${params.customGenre.trim()})`
+        : params.genre;
   const parts = [
     `Story premise: ${params.idea.trim()}`,
-    `Genre: ${params.customGenre?.trim() || params.genre}`,
+    `Genre: ${genreLine}`,
     `Language: ${params.language === "ru" ? "Russian (ru)" : "English (en)"}`,
     `Primary video format: ${params.format}`,
     `Content mode: ${budget.mode === "long_40m" ? "Long Story 40 minutes (8 chapters)" : "Long Story 20 minutes (4 chapters)"}`,
@@ -856,7 +862,26 @@ function buildChapterPrompt(opts: {
   const { bible, chapter, allChapters, memory, tailLines } = opts;
   const parts: string[] = [];
 
-  parts.push(`Story Title: ${bible.title}\nSynopsis: ${bible.synopsis}\nWorld: ${memory.worldDescription}\nCentral Conflict: ${memory.centralConflict}`);
+  const genreLine =
+    bible.params.genre === "custom" && bible.params.customGenre?.trim()
+      ? bible.params.customGenre.trim()
+      : bible.params.customGenre?.trim()
+        ? `${bible.params.genre} (${bible.params.customGenre.trim()})`
+        : bible.params.genre;
+
+  parts.push(
+    `Story Title: ${bible.title}\n` +
+      `Genre: ${genreLine} | Content mode: ${bible.contentMode ?? bible.params.contentMode ?? "long_20m"}\n` +
+      `Synopsis: ${bible.synopsis}\n` +
+      `World: ${memory.worldDescription}\n` +
+      `Central Conflict: ${memory.centralConflict}` +
+      (bible.climaxSummary?.trim() ? `\nPlanned Climax: ${bible.climaxSummary.trim()}` : "") +
+      (bible.resolutionSummary?.trim() ? `\nPlanned Resolution: ${bible.resolutionSummary.trim()}` : ""),
+  );
+
+  if (bible.params.notes?.trim()) {
+    parts.push(`Story Concept & Style Guidelines (maintain across all chapters):\n${bible.params.notes.trim()}`);
+  }
 
   parts.push(
     "Characters & Living State (use exact names):\n" +
