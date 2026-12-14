@@ -30,6 +30,7 @@ const AUDIO_QUEUE_FILE = "audio/queue.json";
 const AUDIO_LINES_DIR = "audio/lines";
 const BACKGROUNDS_DIR = "backgrounds";
 const BACKGROUNDS_MANIFEST_FILE = "backgrounds/manifest.json";
+const SUBTITLES_DIR = "subtitles";
 /** Folders created for every project. Later stages fill them; creating them now fixes the layout. */
 const SUBDIRS = [
   "script",
@@ -449,6 +450,17 @@ export class ProjectRepository {
       if (await this.fs.exists(abs)) await this.fs.copy(abs, `${abs}.bak`);
       const next: BackgroundManifest = { ...manifest, updatedAt: this.iso() };
       await writeBytesAtomic(this.fs, abs, new TextEncoder().encode(JSON.stringify(next, null, 2)));
+    });
+  }
+
+  /** Atomically saves a UTF-8 `.srt` subtitle file inside `<project>/subtitles/`. */
+  saveSubtitles(dir: string, fileName: string, srtText: string): Promise<string> {
+    return this.enqueue(dir, async () => {
+      await this.fs.mkdirp(join(dir, SUBTITLES_DIR));
+      const safeName = fileName.normalize("NFC").replace(/[^\p{L}\p{N}_.-]+/gu, "_");
+      const rel = `${SUBTITLES_DIR}/${safeName.endsWith(".srt") ? safeName : `${safeName}.srt`}`;
+      await writeBytesAtomic(this.fs, join(dir, rel), new TextEncoder().encode(srtText));
+      return rel;
     });
   }
 

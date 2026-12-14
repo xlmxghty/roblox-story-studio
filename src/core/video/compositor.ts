@@ -1,0 +1,310 @@
+import { computeCoverCrop, type CharacterSlotLayout, type SubtitleBoxLayout, type VideoFrameLayout } from "./layout";
+
+export interface LoadedImageAsset {
+  element: HTMLImageElement;
+  width: number;
+  height: number;
+  hasAlpha: boolean;
+}
+
+export interface RenderFrameAssets {
+  background: LoadedImageAsset | null;
+  characters: Record<string, LoadedImageAsset | undefined>;
+  missingBackgroundLabel?: string;
+}
+
+const FONT_STACK = '-apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
+
+/**
+ * Inspects an already-loaded image via a small offscreen canvas to determine whether it contains
+ * genuine transparent pixels (`alpha < 245`). Never fakes background removal.
+ */
+export function detectImageHasAlpha(img: HTMLImageElement, mime: string): boolean {
+  if (mime === "image/jpeg") return false;
+  if (typeof document === "undefined") return true;
+  try {
+    const sample = 64;
+    const c = document.createElement("canvas");
+    c.width = sample;
+    c.height = sample;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return true;
+    ctx.clearRect(0, 0, sample, sample);
+    ctx.drawImage(img, 0, 0, sample, sample);
+    const data = ctx.getImageData(0, 0, sample, sample).data;
+    for (let i = 3; i < data.length; i += 4) {
+      if ((data[i] ?? 255) < 245) return true;
+    }
+    return false;
+  } catch {
+    return mime !== "image/jpeg";
+  }
+}
+
+function roundedRectPath(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+
+function drawBackground(
+  ctx: CanvasRenderingContext2D,
+  layout: VideoFrameLayout,
+  bg: LoadedImageAsset | null,
+  missingLabel?: string,
+): void {
+  const { width, height } = layout;
+
+  if (bg && bg.width > 0 && bg.height > 0) {
+    const crop = computeCoverCrop(bg.width, bg.height, width, height);
+    ctx.drawImage(bg.element, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, width, height);
+
+    // Subtle cinematic vignette at top & bottom to ground characters and ensure crisp subtitle contrast.
+    const bottomGrad = ctx.createLinearGradient(0, height * 0.62, 0, height);
+    bottomGrad.addColorStop(0, "rgba(10, 12, 22, 0)");
+    bottomGrad.addColorStop(1, "rgba(10, 12, 22, 0.42)");
+    ctx.fillStyle = bottomGrad;
+    ctx.fillRect(0, height * 0.62, width, height * 0.38);
+
+    const topGrad = ctx.createLinearGradient(0, 0, 0, height * 0.22);
+    topGrad.addColorStop(0, "rgba(10, 12, 22, 0.28)");
+    topGrad.addColorStop(1, "rgba(10, 12, 22, 0)");
+    ctx.fillStyle = topGrad;
+    ctx.fillRect(0, 0, width, height * 0.22);
+    return;
+  }
+
+  // Atmospheric fallback studio backdrop when location background is not yet uploaded.
+  const grad = ctx.createLinearGradient(0, 0, width, height);
+  grad.addColorStop(0, "#171c33");
+  grad.addColorStop(0.55, "#22294a");
+  grad.addColorStop(1, "#121526");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, width, height);
+
+  // Subtle floor horizon glow for depth
+  const glow = ctx.createRadialGradient(width * 0.5, height * 0.72, 40, width * 0.5, height * 0.72, width * 0.65);
+  glow.addColorStop(0, "rgba(86, 134, 255, 0.16)");
+  glow.addColorStop(1, "rgba(0, 0, 0, 0)");
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, width, height);
+
+  if (missingLabel) {
+    ctx.save();
+    ctx.font = `600 26px ${FONT_STACK}`;
+    const padX = 20;
+    const textW = ctx.measureText(missingLabel).width;
+    const pillW = textW + padX * 2;
+    const pillH = 48;
+    const px = layout.safeMargins.left;
+    const py = layout.safeMargins.top;
+    roundedRectPath(ctx, px, py, pillW, pillH, 12);
+    ctx.fillStyle = "rgba(15, 18, 32, 0.72)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255, 216, 102, 0.6)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = "#ffd866";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(missingLabel, px + padX, py + pillH / 2);
+    ctx.restore();
+  }
+}
+
+function drawCharacterSlot(
+  ctx: CanvasRenderingContext2D,
+  slot: CharacterSlotLayout,
+  asset: LoadedImageAsset | undefined,
+): void {
+  const { box, isSpeaking, brightness, accentColor, name } = slot;
+  ctx.save();
+
+  if (asset && asset.width > 0 && asset.height > 0) {
+    if (asset.hasAlpha) {
+      // Genuine transparent PNG/WebP Roblox sprite: draw cleanly with cinematic shadow & speaker emphasis.
+      const prevFilter = ctx.filter;
+      if ("filter" in ctx) {
+        ctx.filter = brightness < 1 ? `brightness(${brightness}) saturate(0.85)` : "none";
+      }
+      ctx.shadowColor = isSpeaking ? "rgba(0, 0, 0, 0.55)" : "rgba(0, 0, 0, 0.35)";
+      ctx.shadowBlur = isSpeaking ? 30 : 18;
+      ctx.shadowOffsetY = 10;
+
+      // Preserve exact aspect ratio inside slot box anchored at bottom center.
+      const scale = Math.min(box.width / asset.width, box.height / asset.height);
+      const drawW = asset.width * scale;
+      const drawH = asset.height * scale;
+      const drawX = box.x + (box.width - drawW) / 2;
+      const drawY = box.y + (box.height - drawH);
+      ctx.drawImage(asset.element, drawX, drawY, drawW, drawH);
+
+      if ("filter" in ctx) ctx.filter = prevFilter;
+    } else {
+      // Opaque background image (JPEG or solid PNG): never fake cutout — present as a clean framed portrait card.
+      const radius = 28;
+      ctx.shadowColor = "rgba(0, 0, 0, 0.48)";
+      ctx.shadowBlur = isSpeaking ? 32 : 18;
+      ctx.shadowOffsetY = 12;
+      roundedRectPath(ctx, box.x, box.y, box.width, box.height, radius);
+      ctx.fillStyle = "#1a1f36";
+      ctx.fill();
+
+      ctx.save();
+      ctx.shadowColor = "transparent";
+      roundedRectPath(ctx, box.x, box.y, box.width, box.height, radius);
+      ctx.clip();
+      const crop = computeCoverCrop(asset.width, asset.height, box.width, box.height);
+      ctx.drawImage(asset.element, crop.sx, crop.sy, crop.sw, crop.sh, box.x, box.y, box.width, box.height);
+      if (brightness < 1) {
+        ctx.fillStyle = `rgba(10, 12, 22, ${(1 - brightness) * 0.9})`;
+        ctx.fillRect(box.x, box.y, box.width, box.height);
+      }
+      ctx.restore();
+
+      ctx.shadowColor = "transparent";
+      roundedRectPath(ctx, box.x, box.y, box.width, box.height, radius);
+      ctx.strokeStyle = isSpeaking ? accentColor : "rgba(255, 255, 255, 0.22)";
+      ctx.lineWidth = isSpeaking ? 6 : 3;
+      ctx.stroke();
+    }
+  } else {
+    // Character has no uploaded image yet: tasteful semi-transparent avatar silhouette card.
+    const radius = 28;
+    roundedRectPath(ctx, box.x, box.y, box.width, box.height, radius);
+    ctx.fillStyle = isSpeaking ? "rgba(28, 34, 62, 0.84)" : "rgba(18, 22, 40, 0.68)";
+    ctx.fill();
+    ctx.strokeStyle = isSpeaking ? accentColor : "rgba(255, 255, 255, 0.22)";
+    ctx.lineWidth = isSpeaking ? 5 : 2;
+    ctx.stroke();
+
+    const initial = ([...name.trim()][0] ?? "?").toUpperCase();
+    const circleR = Math.min(box.width, box.height) * 0.22;
+    ctx.beginPath();
+    ctx.arc(box.x + box.width / 2, box.y + box.height * 0.38, circleR, 0, Math.PI * 2);
+    ctx.fillStyle = isSpeaking ? accentColor : "rgba(255, 255, 255, 0.16)";
+    ctx.fill();
+
+    ctx.fillStyle = "#ffffff";
+    ctx.font = `800 ${Math.round(circleR * 1.1)}px ${FONT_STACK}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(initial, box.x + box.width / 2, box.y + box.height * 0.38 + 2);
+
+    ctx.font = `700 28px ${FONT_STACK}`;
+    ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
+    ctx.fillText(name, box.x + box.width / 2, box.y + box.height * 0.72, box.width - 32);
+  }
+
+  ctx.restore();
+}
+
+function drawSubtitleBox(ctx: CanvasRenderingContext2D, sub: SubtitleBoxLayout): void {
+  const { box, lines, fontSize, lineHeight, paddingX, paddingY, speakerName, speakerPillHeight, accentColor, pointerX } = sub;
+  ctx.save();
+
+  // Speech-bubble backdrop with subtle glow & shadow
+  ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
+  ctx.shadowBlur = 28;
+  ctx.shadowOffsetY = 8;
+
+  const radius = 24;
+  roundedRectPath(ctx, box.x, box.y, box.width, box.height, radius);
+  ctx.fillStyle = "rgba(14, 17, 29, 0.86)";
+  ctx.fill();
+
+  // Optional downward pointer toward active speaker in "above_speaker" mode
+  if (pointerX !== null) {
+    ctx.shadowColor = "transparent";
+    ctx.beginPath();
+    ctx.moveTo(pointerX - 16, box.y + box.height - 2);
+    ctx.lineTo(pointerX + 16, box.y + box.height - 2);
+    ctx.lineTo(pointerX, box.y + box.height + 18);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(14, 17, 29, 0.86)";
+    ctx.fill();
+  }
+
+  ctx.shadowColor = "transparent";
+  roundedRectPath(ctx, box.x, box.y, box.width, box.height, radius);
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.18)";
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+
+  let textStartY = box.y + paddingY;
+
+  // Vibrant speaker name pill inside top of subtitle card
+  if (speakerName && speakerPillHeight > 0) {
+    const pillFontSize = Math.round(fontSize * 0.62);
+    ctx.font = `800 ${pillFontSize}px ${FONT_STACK}`;
+    const labelW = ctx.measureText(speakerName).width;
+    const pillW = Math.min(box.width - paddingX * 2, labelW + 28);
+    const pillX = box.x + (box.width - pillW) / 2;
+    const pillY = textStartY;
+
+    roundedRectPath(ctx, pillX, pillY, pillW, speakerPillHeight, speakerPillHeight / 2);
+    ctx.fillStyle = accentColor;
+    ctx.fill();
+
+    ctx.fillStyle = "#10131f";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(speakerName, box.x + box.width / 2, pillY + speakerPillHeight / 2 + 1, pillW - 16);
+
+    textStartY += speakerPillHeight + 10;
+  }
+
+  // Crisp outlined Russian subtitle typography
+  ctx.font = `800 ${fontSize}px ${FONT_STACK}`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.lineJoin = "round";
+  ctx.lineWidth = Math.max(6, Math.round(fontSize * 0.18));
+  ctx.strokeStyle = "rgba(0, 0, 0, 0.92)";
+  ctx.fillStyle = "#ffffff";
+
+  const centerX = box.x + box.width / 2;
+  const maxTextW = box.width - paddingX * 2;
+  for (let i = 0; i < lines.length; i++) {
+    const ly = textStartY + lineHeight * i + lineHeight / 2;
+    const line = lines[i]!;
+    ctx.strokeText(line, centerX, ly, maxTextW);
+    ctx.fillText(line, centerX, ly, maxTextW);
+  }
+
+  ctx.restore();
+}
+
+/** Renders one complete 16:9 (1920×1080) or 9:16 (1080×1920) Roblox story frame onto `canvas`. */
+export function renderVideoFrame(
+  canvas: HTMLCanvasElement,
+  layout: VideoFrameLayout,
+  assets: RenderFrameAssets,
+): void {
+  if (canvas.width !== layout.width) canvas.width = layout.width;
+  if (canvas.height !== layout.height) canvas.height = layout.height;
+
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  ctx.clearRect(0, 0, layout.width, layout.height);
+
+  // 1. Scene background
+  drawBackground(ctx, layout, assets.background, assets.missingBackgroundLabel);
+
+  // 2. Characters: draw listeners first, active speaker last (always on top)
+  const ordered = [...layout.characters].sort((a, b) => Number(a.isSpeaking) - Number(b.isSpeaking));
+  for (const slot of ordered) {
+    drawCharacterSlot(ctx, slot, assets.characters[slot.characterId]);
+  }
+
+  // 3. Subtitles
+  if (layout.subtitle) {
+    drawSubtitleBox(ctx, layout.subtitle);
+  }
+}

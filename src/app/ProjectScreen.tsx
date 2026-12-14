@@ -13,6 +13,7 @@ import { baseName } from "./NewProjectScreen";
 import { AnalysisTab } from "./AnalysisTab";
 import { AudioTab } from "./AudioTab";
 import { BackgroundsTab } from "./BackgroundsTab";
+import { VideoTab } from "./VideoTab";
 
 type SaveState = "saved" | "saving" | "unsaved" | "error";
 
@@ -65,7 +66,7 @@ export function ProjectScreen(props: { dir: string; onBack: () => void; onOpenSe
   const [project, setProject] = useState<LoadedProject | null>(null);
   const [data, setData] = useState<ProjectData | null>(null);
   const [text, setText] = useState("");
-  const [tab, setTab] = useState<"script" | "analysis" | "backgrounds" | "audio" | "characters">("script");
+  const [tab, setTab] = useState<"script" | "analysis" | "backgrounds" | "audio" | "video" | "characters">("script");
   const [save, setSave] = useState<SaveState>("saved");
   const [message, setMessage] = useState<string | null>(null);
   const [title, setTitle] = useState("");
@@ -354,6 +355,9 @@ export function ProjectScreen(props: { dir: string; onBack: () => void; onOpenSe
         <button role="tab" aria-selected={tab === "audio"} className={tab === "audio" ? "tab active" : "tab"} onClick={() => setTab("audio")}>
           {t("tabAudio")}
         </button>
+        <button role="tab" aria-selected={tab === "video"} className={tab === "video" ? "tab active" : "tab"} onClick={() => setTab("video")}>
+          {t("tabVideo")}
+        </button>
         <button role="tab" aria-selected={tab === "characters"} className={tab === "characters" ? "tab active" : "tab"} onClick={() => setTab("characters")}>
           {t("tabCharacters")} ({data.characters.length})
         </button>
@@ -378,6 +382,8 @@ export function ProjectScreen(props: { dir: string; onBack: () => void; onOpenSe
       {tab === "backgrounds" && <BackgroundsTab key={analysisRev} dir={dir} format={data.format} />}
 
       {tab === "audio" && <AudioTab key={analysisRev} dir={dir} onOpenSettings={props.onOpenSettings} />}
+
+      {tab === "video" && <VideoTab key={analysisRev} dir={dir} data={data} onNavigateTab={setTab} />}
 
       {tab === "characters" && (
         <div>
