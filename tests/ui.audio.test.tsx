@@ -5,7 +5,13 @@ import { describe, expect, it, vi } from "vitest";
 import { App } from "../src/app/App";
 import { AppProvider } from "../src/app/context";
 import { AnalysisBuilder } from "../src/core/analysis/builder";
-import { addGeminiProject, loadGeminiProjects, putProjectOnCooldown, recordProjectTtsSuccess } from "../src/core/audio/geminiProjects";
+import {
+  addGeminiProject,
+  isProjectCheckRunning,
+  loadGeminiProjects,
+  recordProjectQuotaFailure,
+  recordProjectTtsSuccess,
+} from "../src/core/audio/geminiProjects";
 import { DEFAULT_TTS_MODEL, TtsError } from "../src/core/audio/types";
 import { encodePcmToWav } from "../src/core/audio/wav";
 import { ProjectRepository } from "../src/core/repository";
@@ -210,29 +216,54 @@ describe("UI: Audio / TTS tab (Stage 2)", () => {
     expect(loadGeminiProjects(p.settings)[0]?.successfulRequestsInCycle).toBe(1);
   });
 
-  it("shows informational usage count and remaining adaptive cooldown in Settings without artificial 10-req/24h cap fields", async () => {
+  it("shows informational usage count and checks all independent Gemini project groups via 'Проверить проекты' in Settings without artificial cap/cooldown fields", async () => {
     const user = userEvent.setup();
     const p = fakePlatform(tempRoot());
-    const projKey = await addGeminiProject(p.secrets, p.settings, {
-      name: "Adaptive Project",
-      apiKey: "AIzaSyAdaptiveSettings12345678",
+    const proj1A = await addGeminiProject(p.secrets, p.settings, {
+      name: "Studio Alpha Key 1",
+      googleProjectId: "studio-alpha",
+      apiKey: "AIzaSyAdaptiveSettings11111111",
+    });
+    await addGeminiProject(p.secrets, p.settings, {
+      name: "Studio Alpha Key 2",
+      googleProjectId: "studio-alpha",
+      apiKey: "AIzaSyAdaptiveSettings22222222",
+    });
+    const proj2 = await addGeminiProject(p.secrets, p.settings, {
+      name: "Studio Beta",
+      googleProjectId: "studio-beta",
+      apiKey: "AIzaSyAdaptiveSettings33333333",
     });
     for (let i = 0; i < 12; i++) {
-      recordProjectTtsSuccess(p.settings, projKey.id);
+      recordProjectTtsSuccess(p.settings, proj1A.id);
     }
-    putProjectOnCooldown(p.settings, projKey.id, Date.now(), "Daily quota exhausted");
+    recordProjectQuotaFailure(p.settings, proj2.id, Date.now(), "Daily quota exhausted");
+
+    // Probe answers: Studio Alpha (1 group probe for 2 keys) -> succeeds; Studio Beta -> 429 quota_exhausted
+    p.ttsAnswers.push(
+      fakeWav(0.3),
+      new TtsError("quota", "Resource has been exhausted", 429, undefined, "project_quota"),
+    );
 
     mount(p, "ru");
     await user.click(await screen.findByRole("button", { name: "Настройки" }));
 
     const section = await screen.findByTestId("gemini-projects-section");
-    expect(within(section).getByText(/Успешных запросов: 12/)).toBeTruthy();
-    expect(within(section).getByText(/осталось 15 мин/)).toBeTruthy();
+    expect(within(section).getAllByText(/Успешных запросов: 12/).length).toBeGreaterThanOrEqual(1);
     expect(within(section).queryByLabelText(/Лимит успешных запросов/i)).toBeNull();
     expect(within(section).queryByLabelText(/Кулдаун проекта/i)).toBeNull();
+
+    // Click "Проверить проекты" -> probes 2 independent Google project groups (NOT 3 duplicate calls!)
+    await user.click(within(section).getByRole("button", { name: "Проверить проекты" }));
+    const summaryBox = await screen.findByTestId("gemini-projects-check-summary");
+    expect(within(summaryBox).getByText(/Проверено независимых проектов: 2 · Доступно для TTS: 1/)).toBeTruthy();
+    expect(within(summaryBox).getByText("Доступен")).toBeTruthy();
+    expect(within(summaryBox).getByText("Квота исчерпана")).toBeTruthy();
+    expect(p.ttsCalls).toHaveLength(2);
+    expect(p.ttsCalls.map((c) => c.secretName)).toEqual([proj1A.secretName, proj2.secretName]);
   });
 
-  it("rotates from an exhausted Gemini project to the next project on click, supports Pause -> Resume without turning into Stop, and recovers cleanly after all projects hit cooldown", async () => {
+  it("rotates from an exhausted Gemini project to the next project on click, supports Pause -> Resume without turning into Stop, and re-evaluates all projects fresh on a new run", async () => {
     const user = userEvent.setup();
     const p = fakePlatform(tempRoot());
     const p1 = await addGeminiProject(p.secrets, p.settings, {
@@ -298,13 +329,14 @@ describe("UI: Audio / TTS tab (Stage 2)", () => {
       { secret: p2.secretName, text: "Как дела?" },
     ]);
 
-    // 2) Now suppose Project Beta also hits 429 on a forced re-synthesis -> ends cleanly (not stuck busy),
+    // 2) Now suppose BOTH Alpha and Beta hit 429 on a forced re-synthesis -> each tried once, ends cleanly (not stuck busy),
     //    and adding Project Gamma allows immediate re-run!
+    p.ttsCalls.length = 0;
     p.tts = {
       async synthesize(req) {
         p.ttsCalls.push(req);
-        if (req.secretName === p2.secretName) {
-          throw new TtsError("quota", "Daily quota reached on Beta", 429);
+        if (req.secretName === p1.secretName || req.secretName === p2.secretName) {
+          throw new TtsError("quota", "Daily quota reached", 429);
         }
         return fakeWav(1.1);
       },
@@ -312,6 +344,7 @@ describe("UI: Audio / TTS tab (Stage 2)", () => {
 
     await user.click(screen.getByRole("button", { name: "Озвучить всё" }));
     expect(await screen.findByText(/Достигнут лимит Gemini/i)).toBeTruthy();
+    expect(p.ttsCalls.map((c) => c.secretName)).toEqual([p1.secretName, p2.secretName]);
     // Voiceover button is immediately re-enabled (no stuck batchBusy lock!)
     expect((screen.getByRole("button", { name: "Озвучить всё" }) as HTMLButtonElement).disabled).toBe(false);
 
@@ -319,8 +352,68 @@ describe("UI: Audio / TTS tab (Stage 2)", () => {
       name: "Project Gamma",
       apiKey: "AIzaSyUiGamma3333333333333333",
     });
+    p.ttsCalls.length = 0;
     await user.click(screen.getByRole("button", { name: "Озвучить всё" }));
     expect(await screen.findByText(/Озвучено: 2, взято из кэша: 0/i)).toBeTruthy();
-    expect(p.ttsCalls.slice(-2).every((c) => c.secretName === p3.secretName)).toBe(true);
+    // V2: new run tried Alpha once (429) -> Beta once (429) -> voiced both lines on Gamma (no Gamma retry on Alpha/Beta for Line 2!)
+    expect(p.ttsCalls.map((c) => ({ secret: c.secretName, text: c.text }))).toEqual([
+      { secret: p1.secretName, text: "Привет!" },
+      { secret: p2.secretName, text: "Привет!" },
+      { secret: p3.secretName, text: "Привет!" },
+      { secret: p3.secretName, text: "Как дела?" },
+    ]);
+  });
+
+  it("SettingsScreen: cancelling 'Проверить проекты' releases locks cleanly and never shows a false unavailable summary", async () => {
+    const user = userEvent.setup();
+    const p = fakePlatform(tempRoot());
+    await addGeminiProject(p.secrets, p.settings, {
+      name: "CheckCancel Alpha",
+      googleProjectId: "gcp-ui-c1",
+      apiKey: "AIzaSyUiCancelAlpha1111111111",
+    });
+    await addGeminiProject(p.secrets, p.settings, {
+      name: "CheckCancel Beta",
+      googleProjectId: "gcp-ui-c2",
+      apiKey: "AIzaSyUiCancelBeta22222222222",
+    });
+
+    let notifyInFlight!: () => void;
+    const inFlight = new Promise<void>((resolve) => {
+      notifyInFlight = resolve;
+    });
+    let resolveInFlight!: (wav: Uint8Array) => void;
+    p.tts = {
+      async synthesize() {
+        notifyInFlight();
+        // Stay pending until user clicks Cancel, then settle later like a Rust IPC HTTP call
+        return new Promise<Uint8Array>((resolve) => {
+          resolveInFlight = resolve;
+        });
+      },
+    };
+
+    mount(p, "ru");
+    await user.click(await screen.findByRole("button", { name: "Настройки" }));
+
+    const checkBtn = await screen.findByTestId("check-all-gemini-projects-btn");
+    await user.click(checkBtn);
+    await inFlight;
+
+    const cancelBtn = await screen.findByTestId("cancel-check-gemini-projects-btn");
+    expect(isProjectCheckRunning()).toBe(true);
+
+    await user.click(cancelBtn);
+
+    // UI updates immediately without waiting for the underlying HTTP/IPC request to finish
+    await waitFor(() => expect(screen.getByText("Проверка проектов отменена.")).toBeTruthy());
+    expect(screen.queryByTestId("gemini-projects-check-summary")).toBeNull();
+    expect((screen.getByTestId("check-all-gemini-projects-btn") as HTMLButtonElement).disabled).toBe(false);
+    // Internal lock remains held while the old IPC request is still in flight
+    expect(isProjectCheckRunning()).toBe(true);
+
+    // Once the underlying IPC request finishes, the internal lock releases cleanly
+    resolveInFlight(fakeWav(0.3));
+    await waitFor(() => expect(isProjectCheckRunning()).toBe(false));
   });
 });

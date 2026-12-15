@@ -10,15 +10,17 @@ import {
 import { createDefaultAudioManifest, resolveVoiceForLine, synthesizeLine } from "../core/audio/engine";
 import {
   GlobalGeminiRateLimiter,
+  isProjectCheckRunning,
+  loadGeminiProjects,
   migrateLegacyGeminiKey,
   projectQuotaGroupKey,
-  putProjectOnCooldown,
-  putProjectOnRateLimitCooldown,
+  recordProjectAuthFailure,
+  recordProjectQuotaFailure,
+  recordProjectRateLimitFailure,
   recordProjectTtsSuccess,
-  releaseExpiredCooldowns,
   sanitizeLogText,
   selectAvailableProject,
-  updateGeminiProject,
+  TtsBusyError,
 } from "../core/audio/geminiProjects";
 import { PIPER_VOICE_CATALOG } from "../core/audio/piperCatalog";
 import {
@@ -28,6 +30,7 @@ import {
   normalizeRecoveredQueue,
   runAudioQueue,
   synthesizeGeminiTtsDirect,
+  trackExternalTtsActivity,
   type AudioQueueState,
 } from "../core/audio/queue";
 import { computeChapterAudioStats } from "../core/chapters/manager";
@@ -291,6 +294,7 @@ export function AudioTab(props: {
 
   async function previewCharacterVoice(char: AnalysisCharacter) {
     if (!manifest) return;
+    if (batchBusy || busyLineId !== null || previewCharId !== null) return;
     const voice = manifest.characterVoices[char.id];
     if (!voice || !isVoiceConfigured(voice)) {
       setErrorMsg(t("audioErrNoVoice"));
@@ -301,6 +305,10 @@ export function AudioTab(props: {
     const engine = resolveVoiceEngine(voice);
 
     if (engine === "gemini") {
+      if (isProjectCheckRunning()) {
+        setErrorMsg(t("geminiProjectsCheckBusyNotice"));
+        return;
+      }
       const projects = await migrateLegacyGeminiKey(platform.secrets, platform.settings).catch(() => []);
       const hasAnyEnabled = projects.some((p) => p.enabled);
       setHasKey(hasAnyEnabled);
@@ -371,6 +379,11 @@ export function AudioTab(props: {
     chapterIndex?: number,
   ) {
     if (!analysis || !manifest) return;
+    if (batchBusy || busyLineId !== null || previewCharId !== null) return;
+    if (isProjectCheckRunning()) {
+      setErrorMsg(t("geminiProjectsCheckBusyNotice"));
+      return;
+    }
     setErrorMsg(null);
     setStatusMsg(null);
 
@@ -473,7 +486,7 @@ export function AudioTab(props: {
       setBatchBusy(false);
       setProgress(null);
       if (!(e instanceof TtsCancelled)) {
-        setErrorMsg(err(e));
+        setErrorMsg(e instanceof TtsBusyError ? t("geminiProjectsCheckBusyNotice") : err(e));
       }
     } finally {
       if (abortRef.current === ctrl) {
@@ -509,6 +522,7 @@ export function AudioTab(props: {
 
   async function resynthesizeOne(lineId: string) {
     if (!analysis || !manifest) return;
+    if (batchBusy || busyLineId !== null || previewCharId !== null) return;
     setErrorMsg(null);
     setStatusMsg(null);
 
@@ -517,6 +531,10 @@ export function AudioTab(props: {
     const isGemini = resolveVoiceEngine(voice) === "gemini";
 
     if (isGemini) {
+      if (isProjectCheckRunning()) {
+        setErrorMsg(t("geminiProjectsCheckBusyNotice"));
+        return;
+      }
       const projects = await migrateLegacyGeminiKey(platform.secrets, platform.settings).catch(() => []);
       const keyOk = projects.some((p) => p.enabled);
       setHasKey(keyOk);
@@ -529,6 +547,7 @@ export function AudioTab(props: {
     const lineCtrl = new AbortController();
     lineAbortRef.current = lineCtrl;
     setBusyLineId(lineId);
+    const untrackTts = trackExternalTtsActivity();
     try {
       let updatedManifest: AudioManifest | null = null;
       if (!isGemini) {
@@ -547,23 +566,28 @@ export function AudioTab(props: {
         updatedManifest = res.manifest;
       } else {
         const rateLimiter = new GlobalGeminiRateLimiter(platform.settings);
+        rateLimiter.clearTransientCooldown(Date.now());
         const sleepFn = platform.sleep ?? defaultSleep;
         const triedProjectIds = new Set<string>();
+        const triedGroups = new Set<string>();
 
         while (!updatedManifest) {
           const now = Date.now();
-          const projects = releaseExpiredCooldowns(platform.settings, now);
-          const selected = selectAvailableProject(projects, now, { excludeIds: triedProjectIds });
+          const projects = loadGeminiProjects(platform.settings);
+          const selected = selectAvailableProject(projects, now, {
+            excludeIds: triedProjectIds,
+            excludeGroupKeys: triedGroups,
+          });
           if (!selected) {
-            const hasAnyEnabled = projects.some((p) => p.enabled);
-            if (!hasAnyEnabled) {
+            const enabledProjects = projects.filter((p) => p.enabled && p.status !== "disabled");
+            if (enabledProjects.length === 0) {
               throw new TtsError("no_key", "No available Gemini API project configured", undefined, undefined, "project_auth");
             }
-            const allAuthFailed = projects.filter((p) => p.enabled).every((p) => p.status === "auth_error");
+            const allAuthFailed = triedGroups.size === 0 && enabledProjects.every((p) => triedProjectIds.has(p.id));
             if (allAuthFailed) {
               throw new TtsError("auth", "All configured Gemini API project keys failed authentication", 401, undefined, "project_auth");
             }
-            throw new TtsError("quota", "All configured Gemini API projects are currently on cooldown", 429, undefined, "project_quota");
+            throw new TtsError("quota", "All configured Gemini API projects exhausted quota on this attempt", 429, undefined, "project_quota");
           }
 
           const nextAllowedMs = rateLimiter.getNextAllowedAtMs(Date.now());
@@ -594,36 +618,26 @@ export function AudioTab(props: {
             const safeMsg = sanitizeLogText(ttsErr.message);
 
             if (scope === "project_auth") {
-              updateGeminiProject(platform.settings, selected.id, { status: "auth_error", lastError: safeMsg });
+              recordProjectAuthFailure(platform.settings, selected.id, Date.now(), safeMsg);
               triedProjectIds.add(selected.id);
               continue;
             }
             if (scope === "project_quota") {
-              const cd = putProjectOnCooldown(platform.settings, selected.id, Date.now(), safeMsg, ttsErr.retryAfterSec);
-              const selectedGroup = projectQuotaGroupKey(selected);
-              for (const p of cd.projects) {
-                if (projectQuotaGroupKey(p) === selectedGroup) {
-                  triedProjectIds.add(p.id);
-                }
-              }
-              triedProjectIds.add(selected.id);
+              recordProjectQuotaFailure(platform.settings, selected.id, Date.now(), safeMsg, ttsErr.retryAfterSec);
+              triedGroups.add(projectQuotaGroupKey(selected));
               continue;
             }
             if (scope === "rate_limit") {
-              const currentProjects = releaseExpiredCooldowns(platform.settings, Date.now());
               const selectedGroup = projectQuotaGroupKey(selected);
-              const excludeCurrent = new Set(triedProjectIds);
-              for (const p of currentProjects) {
-                if (projectQuotaGroupKey(p) === selectedGroup) {
-                  excludeCurrent.add(p.id);
-                }
-              }
-              const alt = selectAvailableProject(currentProjects, Date.now(), {
-                excludeIds: excludeCurrent,
+              const nextExcludedGroups = new Set(triedGroups);
+              nextExcludedGroups.add(selectedGroup);
+              const alt = selectAvailableProject(loadGeminiProjects(platform.settings), Date.now(), {
+                excludeIds: triedProjectIds,
+                excludeGroupKeys: nextExcludedGroups,
               });
-              putProjectOnRateLimitCooldown(platform.settings, selected.id, Date.now(), safeMsg, ttsErr.retryAfterSec);
+              recordProjectRateLimitFailure(platform.settings, selected.id, Date.now(), safeMsg, ttsErr.retryAfterSec);
               if (alt) {
-                for (const id of excludeCurrent) triedProjectIds.add(id);
+                triedGroups.add(selectedGroup);
                 continue;
               }
             }
@@ -652,6 +666,7 @@ export function AudioTab(props: {
         setErrorMsg(err(e));
       }
     } finally {
+      untrackTts();
       if (lineAbortRef.current === lineCtrl) {
         lineAbortRef.current = null;
         if (mountedRef.current) {
@@ -690,6 +705,7 @@ export function AudioTab(props: {
     ? computeChapterAudioStats(chapterManifest, analysis, manifest, undefined, statuses)
     : [];
   const failedCount = queueState ? Object.keys(queueState.failedLines).length : 0;
+  const anyTtsOpBusy = batchBusy || busyLineId !== null || previewCharId !== null;
 
   return (
     <div>
@@ -731,7 +747,7 @@ export function AudioTab(props: {
               </div>
               <button
                 className="btn"
-                disabled={!configured || previewCharId === char.id || batchBusy}
+                disabled={!configured || anyTtsOpBusy}
                 onClick={() => void previewCharacterVoice(char)}
               >
                 {previewCharId === char.id ? t("audioPreviewLoading") : t("audioPreviewBtn")}
@@ -860,16 +876,16 @@ export function AudioTab(props: {
         </p>
 
         <div className="row wrap" style={{ marginTop: 8 }}>
-          <button className="btn primary" disabled={batchBusy || busyLineId !== null} onClick={() => void runBatch(false)}>
+          <button className="btn primary" disabled={anyTtsOpBusy} onClick={() => void runBatch(false)}>
             {t("audioSynthesizeMissing")}
           </button>
-          <button className="btn" disabled={batchBusy || busyLineId !== null} onClick={() => void runBatch(true)}>
+          <button className="btn" disabled={anyTtsOpBusy} onClick={() => void runBatch(true)}>
             {t("audioSynthesizeAll")}
           </button>
           {!batchBusy && queueState && failedCount > 0 && (
             <button
               className="btn"
-              disabled={busyLineId !== null}
+              disabled={anyTtsOpBusy}
               onClick={() => void runBatch(false, buildFailedLinesRetryQueue(queueState))}
             >
               {t("audioRetryFailedBtn", { n: failedCount })}
@@ -906,7 +922,7 @@ export function AudioTab(props: {
                   </span>
                   <button
                     className="btn"
-                    disabled={batchBusy || busyLineId !== null || st.isFullyVoiced}
+                    disabled={anyTtsOpBusy || st.isFullyVoiced}
                     onClick={() => void runBatch(false, undefined, new Set(ch.lineIds), ch.index)}
                   >
                     {t("chapVoiceChapterBtn")}
@@ -961,7 +977,7 @@ export function AudioTab(props: {
             voice={resolveVoiceForLine(line, manifest)}
             status={statuses[line.id] ?? "missing"}
             entry={manifest.lines[line.id]}
-            busy={batchBusy}
+            busy={anyTtsOpBusy}
             lineBusy={busyLineId === line.id}
             onResynthesize={() => void resynthesizeOne(line.id)}
           />

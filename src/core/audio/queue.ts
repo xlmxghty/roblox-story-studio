@@ -5,18 +5,19 @@ import type { ProjectRepository } from "../repository";
 import { computeTtsCacheKey, isLineAudioFresh, resolveVoiceEngine } from "./cache";
 import { raceWithAbort, resolveVoiceForLine, synthesizeLine } from "./engine";
 import {
-  earliestCooldownEndMs,
   GlobalGeminiRateLimiter,
+  isProjectCheckRunning,
+  loadGeminiProjects,
   MAX_GLOBAL_COOLDOWN_SEC,
   migrateLegacyGeminiKey,
   projectQuotaGroupKey,
-  putProjectOnCooldown,
-  putProjectOnRateLimitCooldown,
+  recordProjectAuthFailure,
+  recordProjectQuotaFailure,
+  recordProjectRateLimitFailure,
   recordProjectTtsSuccess,
-  releaseExpiredCooldowns,
   sanitizeLogText,
   selectAvailableProject,
-  updateGeminiProject,
+  TtsBusyError,
   type GeminiApiProject,
 } from "./geminiProjects";
 import {
@@ -77,7 +78,7 @@ export interface TtsQueueDiagnosticEvent {
   errorCode?: string;
   errorScope?: TtsErrorScope;
   httpStatus?: number;
-  cooldownSec?: number;
+  retryAfterSec?: number;
   attempt?: number;
   file?: string;
   durationSec?: number;
@@ -143,9 +144,37 @@ interface ActiveQueueSlot {
 }
 
 const activeProjectQueues = new Map<string, ActiveQueueSlot>();
+let activeDirectTtsCount = 0;
 
 export function isProjectQueueActive(dir: string): boolean {
   return activeProjectQueues.has(dir);
+}
+
+/**
+ * Returns true whenever a TTS queue, voice preview, or single-line synthesis is currently running
+ * (excluding project availability checks themselves).
+ */
+export function isTtsGenerationRunning(): boolean {
+  return activeProjectQueues.size > 0 || activeDirectTtsCount > 0;
+}
+
+/**
+ * Returns true whenever ANY TTS activity is running (queue, preview, single-line synthesis, or project check).
+ */
+export function isAnyTtsActivityRunning(): boolean {
+  return isTtsGenerationRunning() || isProjectCheckRunning();
+}
+
+/** Tracks an external single-line TTS operation (e.g. `AudioTab.resynthesizeOne`) for `isAnyTtsActivityRunning()`. */
+export function trackExternalTtsActivity(): () => void {
+  activeDirectTtsCount += 1;
+  let released = false;
+  return () => {
+    if (!released) {
+      released = true;
+      activeDirectTtsCount = Math.max(0, activeDirectTtsCount - 1);
+    }
+  };
 }
 
 /**
@@ -198,7 +227,7 @@ export interface RunAudioQueueOptions {
   /** Optional 1-based chapter label stored in `AudioQueueState` for UI progress display. */
   chapterIndex?: number;
   control?: AudioQueueControl;
-  /** Max retries for transient 5xx/network/rate-limit errors (default: 3). */
+  /** Max retries for transient 5xx/network/rate-limit errors when no alternative project exists (default: 3). */
   maxTransientRetries?: number;
   /** Base exponential backoff in seconds for transient errors (default: 5). */
   baseBackoffSec?: number;
@@ -442,8 +471,6 @@ export function classifyTtsError(rawErr: unknown): { ttsErr: TtsError; scope: Tt
     return { ttsErr, scope: "transient" };
   }
 
-  // Unknown format/decode/runtime line errors affect only the current line and must neither
-  // claim a global Google account ban nor spin through all API keys.
   return { ttsErr, scope: "line_error" };
 }
 
@@ -462,16 +489,19 @@ const ERROR_PAUSE_CODES: ReadonlySet<AudioQueuePauseCode> = new Set([
 ]);
 
 /**
- * Executes or resumes a persistent, sequential TTS queue with:
- * - Per-project active-run coordination (cancels any stale loop on the same project and always releases in `finally`);
- * - Global persistent rate limiting across all Gemini TTS projects and app restarts;
- * - Adaptive per-project rotation without artificial request caps (progressive 15 → 30 → 60 → 120 → 240 min cooldown on project quota 429, short RPM cooldown on RPM/TPM 429);
- * - Strict error classification (rotates across projects on project quota/auth/RPM errors, skips broken lines without key rotation, pauses cleanly on global account/model restrictions);
- * - Immediate per-line WAV + manifest + queue persistence;
- * - Complete independence of local Piper lines from Gemini keys and rate limits.
+ * Executes or resumes a persistent, sequential TTS queue (V2 Reliability Architecture):
+ * - Every new queue run treats all enabled Gemini projects as fresh candidates in saved rotation order
+ *   (old `cooldownUntil`, `quota_exhausted`, `rate_limited`, or `auth_error` fields NEVER block a new run);
+ * - Uses temporary run-scoped exclusion sets (`runUnavailableGroups` by `googleProjectId` and `runUnavailableProjectIds`)
+ *   so an exhausted Google project group is skipped for all remaining lines in the SAME run (without duplicate retries
+ *   on sibling keys of the same Google project), and automatically gets a fresh chance on the next run;
+ * - No pre-line test probes: the real synthesis request for the current line determines project availability;
+ * - Strict error classification, immediate per-line atomic WAV + manifest persistence, and full Piper independence.
  */
 export async function runAudioQueue(opts: RunAudioQueueOptions): Promise<RunAudioQueueResult> {
-  // If a previous queue run for this project directory is still winding down, abort it and wait for release.
+  if (isProjectCheckRunning()) {
+    throw new TtsBusyError();
+  }
   const prevSlot = activeProjectQueues.get(opts.dir);
   if (prevSlot) {
     prevSlot.abort();
@@ -519,10 +549,21 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
   const baseBackoffSec = opts.baseBackoffSec ?? 5;
   const rateLimiter = new GlobalGeminiRateLimiter(opts.settings);
 
+  // V2 rule: clear any stale Retry-After backoff stored in localStorage from a previous run
+  // so old cooldown/Retry-After values never block starting a fresh queue run.
+  rateLimiter.clearTransientCooldown(nowMs());
+
   // Ensure legacy single key is migrated automatically without user re-entry.
   let projects = await migrateLegacyGeminiKey(opts.secrets, opts.settings, { now: nowIso });
-  projects = releaseExpiredCooldowns(opts.settings, nowMs());
+  projects = loadGeminiProjects(opts.settings);
   let manifest = opts.manifest;
+
+  // V2 run-scoped temporary unavailable sets:
+  // - `runUnavailableGroups`: Google project groups (`projectQuotaGroupKey(p)`) that returned quota/rate-limit/5xx in THIS run.
+  // - `runUnavailableProjectIds`: Individual key entries (`p.id`) that returned auth/Keychain errors in THIS run.
+  // Automatically reset on every new `runAudioQueue` invocation!
+  const runUnavailableGroups = new Set<string>();
+  const runUnavailableProjectIds = new Set<string>();
 
   let state: AudioQueueState;
   if (opts.resumeState) {
@@ -608,8 +649,6 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
     return { state, manifest, projects };
   }
 
-  // Note: `AudioTab.pauseQueue()` sets `pausedRef.current = true` AND aborts `signal` to interrupt sleeps/HTTP waits.
-  // Always check `shouldPause()` BEFORE treating `effectiveSignal.aborted` as a permanent stop!
   const shouldPause = () => Boolean(opts.control?.isPaused() && !opts.control?.isStopped());
   const shouldStop = () => Boolean(opts.control?.isStopped() || (effectiveSignal.aborted && !shouldPause()));
 
@@ -641,6 +680,8 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
     });
     return { state, manifest, projects };
   };
+
+  let lastProjectErrorMsg: string | undefined;
 
   while (state.pendingLineIds.length > 0) {
     if (shouldPause() || shouldStop()) {
@@ -753,11 +794,9 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
       }
     }
 
-    // 3. Process this Gemini line with bounded retries & automatic project rotation.
-    const triedProjectIds = new Set<string>();
+    // 3. Process this Gemini line using run-scoped project exclusions (`runUnavailableGroups` & `runUnavailableProjectIds`).
     let transientAttempts = 0;
-    let projectSwitchCount = 0;
-    let lastProjectErrorMsg: string | undefined;
+    let lineSwitchAttempts = 0;
     let lineFinished = false;
 
     while (!lineFinished) {
@@ -765,33 +804,35 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
         return finishCancelledOrPaused();
       }
 
-      projects = releaseExpiredCooldowns(opts.settings, nowMs());
+      projects = loadGeminiProjects(opts.settings);
       const selected = selectAvailableProject(projects, nowMs(), {
         preferredId: state.activeProjectId,
-        excludeIds: triedProjectIds,
+        excludeIds: runUnavailableProjectIds,
+        excludeGroupKeys: runUnavailableGroups,
       });
 
       if (!selected) {
-        const earliest = earliestCooldownEndMs(projects, nowMs());
-        const hasAnyEnabled = projects.some((p) => p.enabled);
-        const allAuthFailed = hasAnyEnabled && projects.filter((p) => p.enabled).every((p) => p.status === "auth_error");
+        const enabledProjects = projects.filter((p) => p.enabled && p.status !== "disabled");
+        const hasAnyEnabled = enabledProjects.length > 0;
+        const allFailedByAuthInRun =
+          hasAnyEnabled &&
+          runUnavailableGroups.size === 0 &&
+          enabledProjects.every((p) => runUnavailableProjectIds.has(p.id));
         state.status = "paused";
         state.activeProjectId = undefined;
         state.activeProjectName = undefined;
         state.activeLineId = undefined;
+        state.nextAllowedAt = undefined;
         state.currentRequestState = "idle";
         if (lastProjectErrorMsg) {
           state.pauseReason = lastProjectErrorMsg;
         }
         if (!hasAnyEnabled) {
           state.pauseCode = "no_projects";
-        } else if (allAuthFailed) {
+        } else if (allFailedByAuthInRun) {
           state.pauseCode = "auth_failed";
-        } else if (earliest !== null) {
-          state.pauseCode = "all_projects_cooldown";
-          state.nextAllowedAt = new Date(earliest).toISOString();
         } else {
-          state.pauseCode = "no_projects";
+          state.pauseCode = "all_projects_cooldown";
         }
         await persistAndNotify();
         emit({
@@ -799,7 +840,7 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
           lineId,
           queueStatus: "paused",
           pauseCode: state.pauseCode,
-          message: `Queue paused (${state.pauseCode}): no available Gemini projects remaining${lastProjectErrorMsg ? ` — ${lastProjectErrorMsg}` : ""}`,
+          message: `Queue paused (${state.pauseCode}): all independent Gemini projects unavailable in this run${lastProjectErrorMsg ? ` — ${lastProjectErrorMsg}` : ""}`,
         });
         return { state, manifest, projects };
       }
@@ -816,19 +857,19 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
         message: `Selected Gemini project "${selected.name}" (${selected.id}) for line ${lineId}`,
       });
 
-      if (projectSwitchCount > 0 || transientAttempts > 0) {
+      if (lineSwitchAttempts > 0 || transientAttempts > 0) {
         emit({
           type: "line_retry",
           lineId,
           engine: "gemini",
           projectId: selected.id,
           projectName: selected.name,
-          attempt: projectSwitchCount + transientAttempts + 1,
+          attempt: lineSwitchAttempts + transientAttempts + 1,
           message: `Retrying line ${lineId} via project "${selected.name}" (${selected.id})`,
         });
       }
 
-      // Enforce global persistent rate limit BEFORE every Gemini TTS request.
+      // Enforce global rolling RPM / inter-request spacing BEFORE every Gemini TTS request.
       const nextAllowedMs = rateLimiter.getNextAllowedAtMs(nowMs());
       if (nextAllowedMs > nowMs()) {
         state.currentRequestState = "waiting_rate_limit";
@@ -847,11 +888,10 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
         }
       }
 
-      state.currentRequestState = projectSwitchCount > 0 || transientAttempts > 0 ? "retrying" : "synthesizing";
+      state.currentRequestState = lineSwitchAttempts > 0 || transientAttempts > 0 ? "retrying" : "synthesizing";
       state.nextAllowedAt = undefined;
       await persistAndNotify();
 
-      // Record attempt in global persistent rate limiter right before sending.
       rateLimiter.recordRequest(nowMs());
 
       try {
@@ -871,8 +911,6 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
         });
         manifest = res.manifest;
 
-        // Record informational success stats and reset any consecutive quota-hit streak.
-        // No artificial request cap: keep using this project as long as Google accepts requests.
         const successOutcome = recordProjectTtsSuccess(opts.settings, selected.id, nowMs());
         projects = successOutcome.projects;
 
@@ -909,11 +947,12 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
           errorCode: ttsErr.code,
           errorScope: scope,
           httpStatus: ttsErr.status,
+          retryAfterSec: ttsErr.retryAfterSec,
           message: `Error on line ${lineId} via project "${selected.name}" [code=${ttsErr.code}, scope=${scope}${ttsErr.status ? `, http=${ttsErr.status}` : ""}]: ${safeMsg}`,
         });
 
         // A. Line-specific error (400/404 bad_request, empty audio, content block, invalid WAV):
-        // Never penalize the API key and never spin through all projects — mark this line failed and continue.
+        // Never penalize the API key and never rotate projects — mark this line failed and continue.
         if (scope === "bad_request" || scope === "line_error") {
           state.failedLines[lineId] = safeMsg;
           state.pendingLineIds.shift();
@@ -924,19 +963,19 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
         }
 
         // B. Local project auth/Keychain error (401, missing key, or project-scoped 403):
-        // Mark this project as auth_error and switch immediately to the next available project.
+        // Record diagnostic auth_error, mark this key unavailable in the current run, and switch to next candidate.
         if (scope === "project_auth") {
-          projects = updateGeminiProject(opts.settings, selected.id, {
-            status: "auth_error",
-            lastError: safeMsg,
-          });
+          projects = recordProjectAuthFailure(opts.settings, selected.id, nowMs(), safeMsg);
           lastProjectErrorMsg = safeMsg;
-          triedProjectIds.add(selected.id);
-          projectSwitchCount += 1;
+          runUnavailableProjectIds.add(selected.id);
+          lineSwitchAttempts += 1;
           transientAttempts = 0;
           state.activeProjectId = undefined;
           state.activeProjectName = undefined;
-          const nextProj = selectAvailableProject(projects, nowMs(), { excludeIds: triedProjectIds });
+          const nextProj = selectAvailableProject(projects, nowMs(), {
+            excludeIds: runUnavailableProjectIds,
+            excludeGroupKeys: runUnavailableGroups,
+          });
           emit({
             type: "project_switched",
             lineId,
@@ -947,31 +986,28 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
             errorScope: scope,
             message: nextProj
               ? `Switching from "${selected.name}" (auth_error) to "${nextProj.name}"`
-              : `Project "${selected.name}" marked auth_error; no more available projects`,
+              : `Project "${selected.name}" failed authentication; no more available projects in this run`,
           });
           await persistAndNotify();
           continue;
         }
 
         // C. Per-project quota exhaustion (HTTP 429 daily / free-tier / project quota):
-        // Apply progressive adaptive cooldown (15 → 30 → 60 → 120 → 240 min, or project Retry-After)
-        // strictly to this project (NEVER to GlobalGeminiRateLimiter) and switch to the next project.
+        // Record diagnostic-only quota info (NO blocking cooldownUntil) and mark the entire Google project group
+        // unavailable for the remainder of THIS run so sibling keys and subsequent lines do not re-hit it.
         if (scope === "project_quota") {
-          const cd = putProjectOnCooldown(opts.settings, selected.id, nowMs(), safeMsg, ttsErr.retryAfterSec);
-          projects = cd.projects;
+          const diag = recordProjectQuotaFailure(opts.settings, selected.id, nowMs(), safeMsg, ttsErr.retryAfterSec);
+          projects = diag.projects;
           lastProjectErrorMsg = safeMsg;
-          const selectedGroup = projectQuotaGroupKey(selected);
-          for (const p of projects) {
-            if (projectQuotaGroupKey(p) === selectedGroup) {
-              triedProjectIds.add(p.id);
-            }
-          }
-          triedProjectIds.add(selected.id);
-          projectSwitchCount += 1;
+          runUnavailableGroups.add(projectQuotaGroupKey(selected));
+          lineSwitchAttempts += 1;
           transientAttempts = 0;
           state.activeProjectId = undefined;
           state.activeProjectName = undefined;
-          const nextProj = selectAvailableProject(projects, nowMs(), { excludeIds: triedProjectIds });
+          const nextProj = selectAvailableProject(projects, nowMs(), {
+            excludeIds: runUnavailableProjectIds,
+            excludeGroupKeys: runUnavailableGroups,
+          });
           emit({
             type: "project_switched",
             lineId,
@@ -980,35 +1016,33 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
             nextProjectId: nextProj?.id,
             nextProjectName: nextProj?.name,
             errorScope: scope,
-            cooldownSec: cd.cooldownSec,
+            retryAfterSec: ttsErr.retryAfterSec,
             message: nextProj
-              ? `Project "${selected.name}" placed on cooldown (${Math.round(cd.cooldownSec / 60)}m); switching to "${nextProj.name}"`
-              : `Project "${selected.name}" placed on cooldown (${Math.round(cd.cooldownSec / 60)}m); all projects exhausted`,
+              ? `Project group "${selected.name}" quota exhausted for this run; switching to "${nextProj.name}"`
+              : `Project group "${selected.name}" quota exhausted; all independent projects tried in this run`,
           });
           await persistAndNotify();
           continue;
         }
 
         // D. Per-minute / per-second rate limit (HTTP 429 RPM/TPM/RPS):
-        // If another project is available, put ONLY this project on a short RPM cooldown (without escalating
-        // daily consecutiveQuotaHits) and rotate immediately to the next project!
-        // If NO other project is available, perform bounded short backoff retries (never multi-hour hangs).
+        // If another independent Google project group is available in this run, exclude this group for the run
+        // and switch immediately without waiting. Otherwise perform bounded short backoff retries (max 120s).
         if (scope === "rate_limit") {
           const selectedGroup = projectQuotaGroupKey(selected);
-          const excludeIfSwitched = new Set(triedProjectIds);
-          for (const p of projects) {
-            if (projectQuotaGroupKey(p) === selectedGroup) {
-              excludeIfSwitched.add(p.id);
-            }
-          }
-          const nextProj = selectAvailableProject(projects, nowMs(), { excludeIds: excludeIfSwitched });
+          const candidateGroupsExcluded = new Set(runUnavailableGroups);
+          candidateGroupsExcluded.add(selectedGroup);
+          const nextProj = selectAvailableProject(projects, nowMs(), {
+            excludeIds: runUnavailableProjectIds,
+            excludeGroupKeys: candidateGroupsExcluded,
+          });
 
           if (nextProj) {
-            const cd = putProjectOnRateLimitCooldown(opts.settings, selected.id, nowMs(), safeMsg, ttsErr.retryAfterSec);
-            projects = cd.projects;
+            const diag = recordProjectRateLimitFailure(opts.settings, selected.id, nowMs(), safeMsg, ttsErr.retryAfterSec);
+            projects = diag.projects;
             lastProjectErrorMsg = safeMsg;
-            for (const id of excludeIfSwitched) triedProjectIds.add(id);
-            projectSwitchCount += 1;
+            runUnavailableGroups.add(selectedGroup);
+            lineSwitchAttempts += 1;
             transientAttempts = 0;
             state.activeProjectId = undefined;
             state.activeProjectName = undefined;
@@ -1020,8 +1054,8 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
               nextProjectId: nextProj.id,
               nextProjectName: nextProj.name,
               errorScope: scope,
-              cooldownSec: cd.cooldownSec,
-              message: `Project "${selected.name}" hit RPM/TPM limit (short cooldown ${cd.cooldownSec}s); switching to "${nextProj.name}"`,
+              retryAfterSec: ttsErr.retryAfterSec,
+              message: `Project "${selected.name}" hit RPM/TPM limit; switching to independent project "${nextProj.name}"`,
             });
             await persistAndNotify();
             continue;
@@ -1030,8 +1064,8 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
           transientAttempts += 1;
           const rawBackoffSec = ttsErr.retryAfterSec ?? baseBackoffSec * Math.pow(2, transientAttempts - 1);
           if (transientAttempts > maxTransientRetries || rawBackoffSec > MAX_GLOBAL_COOLDOWN_SEC) {
-            const cd = putProjectOnRateLimitCooldown(opts.settings, selected.id, nowMs(), safeMsg, ttsErr.retryAfterSec);
-            projects = cd.projects;
+            const diag = recordProjectRateLimitFailure(opts.settings, selected.id, nowMs(), safeMsg, ttsErr.retryAfterSec);
+            projects = diag.projects;
             state.failedLines[lineId] = safeMsg;
             state.status = "paused";
             state.pauseCode = "rate_limit";
@@ -1039,8 +1073,8 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
             state.activeProjectId = undefined;
             state.activeProjectName = undefined;
             state.activeLineId = undefined;
+            state.nextAllowedAt = undefined;
             state.currentRequestState = "idle";
-            state.nextAllowedAt = cd.cooldownUntil;
             await persistAndNotify();
             emit({
               type: "queue_finished",
@@ -1060,19 +1094,21 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
         }
 
         // E. Transient 5xx server or network error:
-        // Retry with bounded exponential backoff; if retries on this project are exhausted on a 5xx server
-        // error and another project is available, switch to the next project before giving up.
         if (scope === "transient") {
           transientAttempts += 1;
           const rawBackoffSec = ttsErr.retryAfterSec ?? baseBackoffSec * Math.pow(2, transientAttempts - 1);
           if (transientAttempts > maxTransientRetries || rawBackoffSec > MAX_GLOBAL_COOLDOWN_SEC) {
             if (ttsErr.code !== "network") {
-              const excludeCurrent = new Set(triedProjectIds);
-              excludeCurrent.add(selected.id);
-              const nextProj = selectAvailableProject(projects, nowMs(), { excludeIds: excludeCurrent });
+              const selectedGroup = projectQuotaGroupKey(selected);
+              const candidateGroupsExcluded = new Set(runUnavailableGroups);
+              candidateGroupsExcluded.add(selectedGroup);
+              const nextProj = selectAvailableProject(projects, nowMs(), {
+                excludeIds: runUnavailableProjectIds,
+                excludeGroupKeys: candidateGroupsExcluded,
+              });
               if (nextProj) {
-                triedProjectIds.add(selected.id);
-                projectSwitchCount += 1;
+                runUnavailableGroups.add(selectedGroup);
+                lineSwitchAttempts += 1;
                 transientAttempts = 0;
                 lastProjectErrorMsg = safeMsg;
                 state.activeProjectId = undefined;
@@ -1099,6 +1135,7 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
             state.activeProjectId = undefined;
             state.activeProjectName = undefined;
             state.activeLineId = undefined;
+            state.nextAllowedAt = undefined;
             state.currentRequestState = "idle";
             await persistAndNotify();
             emit({
@@ -1119,17 +1156,14 @@ async function executeAudioQueue(opts: RunAudioQueueOptions, effectiveSignal: Ab
         }
 
         // F. Global account / organization / region / billing / model-overload restriction:
-        // Never rotate around global restrictions, and never write multi-hour locks into GlobalGeminiRateLimiter.
         state.status = "paused";
         state.pauseCode = "account_or_model_limit";
         state.pauseReason = safeMsg;
         state.activeProjectId = undefined;
         state.activeProjectName = undefined;
         state.activeLineId = undefined;
+        state.nextAllowedAt = undefined;
         state.currentRequestState = "idle";
-        if (ttsErr.retryAfterSec && ttsErr.retryAfterSec > 0) {
-          state.nextAllowedAt = new Date(nowMs() + ttsErr.retryAfterSec * 1000).toISOString();
-        }
         await persistAndNotify();
         emit({
           type: "queue_finished",
@@ -1171,109 +1205,108 @@ export interface DirectGeminiTtsOptions {
 }
 
 /**
- * Executes a single Gemini TTS request (such as voice preview) through the exact same
- * project manager, GlobalGeminiRateLimiter, per-project cycle counter, and error/rotation rules
- * as the automatic queue — so previews can never bypass the global rate limiter or quota policies.
+ * Executes a single Gemini TTS request (such as voice preview) through the V2 project manager:
+ * tries all enabled projects fresh in rotation order (ignoring old cooldowns), skips sibling keys
+ * of the same `googleProjectId` on quota failure, and enforces `GlobalGeminiRateLimiter`.
  */
 export async function synthesizeGeminiTtsDirect(
   opts: DirectGeminiTtsOptions,
 ): Promise<{ wavBytes: Uint8Array; project: GeminiApiProject }> {
-  const nowMs = opts.nowMs ?? (() => Date.now());
-  const nowIso = () => new Date(nowMs()).toISOString();
-  const sleep = opts.sleep ?? defaultSleep;
-  const rateLimiter = new GlobalGeminiRateLimiter(opts.settings);
+  if (isProjectCheckRunning()) {
+    throw new TtsBusyError();
+  }
+  activeDirectTtsCount += 1;
+  try {
+    const nowMs = opts.nowMs ?? (() => Date.now());
+    const nowIso = () => new Date(nowMs()).toISOString();
+    const sleep = opts.sleep ?? defaultSleep;
+    const rateLimiter = new GlobalGeminiRateLimiter(opts.settings);
+    rateLimiter.clearTransientCooldown(nowMs());
 
-  await migrateLegacyGeminiKey(opts.secrets, opts.settings, { now: nowIso });
-  const triedProjectIds = new Set<string>();
+    await migrateLegacyGeminiKey(opts.secrets, opts.settings, { now: nowIso });
+    const triedProjectIds = new Set<string>();
+    const triedGroups = new Set<string>();
 
-  while (true) {
-    if (opts.signal?.aborted) throw new TtsCancelled();
+    while (true) {
+      if (opts.signal?.aborted) throw new TtsCancelled();
 
-    const projects = releaseExpiredCooldowns(opts.settings, nowMs());
-    const selected = selectAvailableProject(projects, nowMs(), { excludeIds: triedProjectIds });
-    if (!selected) {
-      const hasAnyEnabled = projects.some((p) => p.enabled);
-      if (!hasAnyEnabled) {
-        throw new TtsError("no_key", "No available Gemini API project configured", undefined, undefined, "project_auth");
-      }
-      const allAuthFailed = projects.filter((p) => p.enabled).every((p) => p.status === "auth_error");
-      if (allAuthFailed) {
-        throw new TtsError("auth", "All configured Gemini API project keys failed authentication", 401, undefined, "project_auth");
-      }
-      throw new TtsError("quota", "All configured Gemini API projects are currently on cooldown", 429, undefined, "project_quota");
-    }
-
-    // Enforce global persistent rate limit BEFORE sending.
-    const nextAllowedMs = rateLimiter.getNextAllowedAtMs(nowMs());
-    if (nextAllowedMs > nowMs()) {
-      await sleep(nextAllowedMs - nowMs(), opts.signal);
-    }
-    if (opts.signal?.aborted) throw new TtsCancelled();
-
-    rateLimiter.recordRequest(nowMs());
-
-    try {
-      const wavBytes = await raceWithAbort(
-        opts.transport.synthesize({
-          model: opts.model,
-          text: opts.text,
-          voice: opts.voice,
-          style: opts.style,
-          sampleRate: opts.sampleRate,
-          secretName: selected.secretName,
-        }),
-        opts.signal,
-      );
-      recordProjectTtsSuccess(opts.settings, selected.id, nowMs());
-      return { wavBytes, project: selected };
-    } catch (e) {
-      if (e instanceof TtsCancelled || opts.signal?.aborted) throw new TtsCancelled();
-
-      const { ttsErr, scope } = classifyTtsError(e);
-      const safeMsg = sanitizeLogText(ttsErr.message);
-
-      if (scope === "project_auth") {
-        updateGeminiProject(opts.settings, selected.id, {
-          status: "auth_error",
-          lastError: safeMsg,
-        });
-        triedProjectIds.add(selected.id);
-        continue;
-      }
-
-      if (scope === "project_quota") {
-        const cd = putProjectOnCooldown(opts.settings, selected.id, nowMs(), safeMsg, ttsErr.retryAfterSec);
-        const selectedGroup = projectQuotaGroupKey(selected);
-        for (const p of cd.projects) {
-          if (projectQuotaGroupKey(p) === selectedGroup) {
-            triedProjectIds.add(p.id);
-          }
+      const projects = loadGeminiProjects(opts.settings);
+      const selected = selectAvailableProject(projects, nowMs(), {
+        excludeIds: triedProjectIds,
+        excludeGroupKeys: triedGroups,
+      });
+      if (!selected) {
+        const enabledProjects = projects.filter((p) => p.enabled && p.status !== "disabled");
+        if (enabledProjects.length === 0) {
+          throw new TtsError("no_key", "No available Gemini API project configured", undefined, undefined, "project_auth");
         }
-        triedProjectIds.add(selected.id);
-        continue;
+        const allAuthFailed = triedGroups.size === 0 && enabledProjects.every((p) => triedProjectIds.has(p.id));
+        if (allAuthFailed) {
+          throw new TtsError("auth", "All configured Gemini API project keys failed authentication", 401, undefined, "project_auth");
+        }
+        throw new TtsError("quota", "All configured Gemini API projects exhausted quota on this attempt", 429, undefined, "project_quota");
       }
 
-      if (scope === "rate_limit") {
-        const currentProjects = releaseExpiredCooldowns(opts.settings, nowMs());
-        const selectedGroup = projectQuotaGroupKey(selected);
-        const excludeCurrent = new Set(triedProjectIds);
-        for (const p of currentProjects) {
-          if (projectQuotaGroupKey(p) === selectedGroup) {
-            excludeCurrent.add(p.id);
-          }
-        }
-        const alt = selectAvailableProject(currentProjects, nowMs(), {
-          excludeIds: excludeCurrent,
-        });
-        putProjectOnRateLimitCooldown(opts.settings, selected.id, nowMs(), safeMsg, ttsErr.retryAfterSec);
-        if (alt) {
-          for (const id of excludeCurrent) triedProjectIds.add(id);
+      const nextAllowedMs = rateLimiter.getNextAllowedAtMs(nowMs());
+      if (nextAllowedMs > nowMs()) {
+        await sleep(nextAllowedMs - nowMs(), opts.signal);
+      }
+      if (opts.signal?.aborted) throw new TtsCancelled();
+
+      rateLimiter.recordRequest(nowMs());
+
+      try {
+        const wavBytes = await raceWithAbort(
+          opts.transport.synthesize({
+            model: opts.model,
+            text: opts.text,
+            voice: opts.voice,
+            style: opts.style,
+            sampleRate: opts.sampleRate,
+            secretName: selected.secretName,
+          }),
+          opts.signal,
+        );
+        recordProjectTtsSuccess(opts.settings, selected.id, nowMs());
+        return { wavBytes, project: selected };
+      } catch (e) {
+        if (e instanceof TtsCancelled || opts.signal?.aborted) throw new TtsCancelled();
+
+        const { ttsErr, scope } = classifyTtsError(e);
+        const safeMsg = sanitizeLogText(ttsErr.message);
+
+        if (scope === "project_auth") {
+          recordProjectAuthFailure(opts.settings, selected.id, nowMs(), safeMsg);
+          triedProjectIds.add(selected.id);
           continue;
         }
+
+        if (scope === "project_quota") {
+          recordProjectQuotaFailure(opts.settings, selected.id, nowMs(), safeMsg, ttsErr.retryAfterSec);
+          triedGroups.add(projectQuotaGroupKey(selected));
+          continue;
+        }
+
+        if (scope === "rate_limit") {
+          const selectedGroup = projectQuotaGroupKey(selected);
+          const nextExcludedGroups = new Set(triedGroups);
+          nextExcludedGroups.add(selectedGroup);
+          const alt = selectAvailableProject(loadGeminiProjects(opts.settings), nowMs(), {
+            excludeIds: triedProjectIds,
+            excludeGroupKeys: nextExcludedGroups,
+          });
+          recordProjectRateLimitFailure(opts.settings, selected.id, nowMs(), safeMsg, ttsErr.retryAfterSec);
+          if (alt) {
+            triedGroups.add(selectedGroup);
+            continue;
+          }
+          throw new TtsError(ttsErr.code, safeMsg, ttsErr.status, ttsErr.retryAfterSec, scope);
+        }
+
         throw new TtsError(ttsErr.code, safeMsg, ttsErr.status, ttsErr.retryAfterSec, scope);
       }
-
-      throw new TtsError(ttsErr.code, safeMsg, ttsErr.status, ttsErr.retryAfterSec, scope);
     }
+  } finally {
+    activeDirectTtsCount = Math.max(0, activeDirectTtsCount - 1);
   }
 }

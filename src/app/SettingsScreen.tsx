@@ -1,19 +1,26 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { DEFAULT_GEMINI_MODEL, testGemini } from "../core/analysis/gemini";
 import {
   addGeminiProject,
+  checkAllGeminiProjects,
   checkGeminiProject,
-  isProjectInCooldown,
+  loadGeminiProjects,
   loadRateLimitConfig,
   migrateLegacyGeminiKey,
-  releaseExpiredCooldowns,
   removeGeminiProject,
   saveRateLimitConfig,
   selectAvailableProject,
+  TtsBusyError,
   updateGeminiProject,
   type GeminiApiProject,
+  type GeminiProjectCheckCategory,
+  type GeminiProjectsBatchCheckSummary,
+  type GeminiProjectsCheckProgress,
   type GeminiRateLimitConfig,
 } from "../core/audio/geminiProjects";
+import { isAnyTtsActivityRunning, isTtsGenerationRunning } from "../core/audio/queue";
+import { TtsCancelled } from "../core/audio/types";
+import type { Key } from "../i18n";
 import { useApp } from "./context";
 import { Segmented } from "./Segmented";
 
@@ -106,52 +113,55 @@ function GeminiSettings() {
   );
 }
 
-function formatCooldownTime(iso?: string): string {
+function formatCheckTimestamp(iso?: string): string {
   if (!iso) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleString([], { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 
-function formatCooldownRemaining(iso: string | undefined, nowMs: number, uiLang: "ru" | "en"): string {
-  if (!iso) return "";
-  const untilMs = Date.parse(iso);
-  if (!Number.isFinite(untilMs) || untilMs <= nowMs) return "";
-  const totalMin = Math.max(1, Math.ceil((untilMs - nowMs) / 60_000));
-  const hours = Math.floor(totalMin / 60);
-  const mins = totalMin % 60;
-  if (uiLang === "ru") {
-    if (hours > 0 && mins > 0) return `${hours} ч ${mins} мин`;
-    if (hours > 0) return `${hours} ч`;
-    return `${totalMin} мин`;
-  }
-  if (hours > 0 && mins > 0) return `${hours}h ${mins}m`;
-  if (hours > 0) return `${hours}h`;
-  return `${totalMin}m`;
-}
+const CHECK_CATEGORY_KEY: Record<GeminiProjectCheckCategory, Key> = {
+  available: "geminiCheckCatAvailable",
+  quota_exhausted: "geminiCheckCatQuota",
+  rate_limited: "geminiCheckCatRateLimit",
+  auth_error: "geminiCheckCatAuth",
+  connection_error: "geminiCheckCatConnection",
+  unknown_error: "geminiCheckCatUnknown",
+};
 
 function GeminiTtsProjectsSettings() {
-  const { t, uiLang, err, platform, confirm } = useApp();
+  const { t, err, platform, confirm } = useApp();
   const [projects, setProjects] = useState<GeminiApiProject[]>([]);
   const [rateCfg, setRateCfg] = useState<GeminiRateLimitConfig>(() => loadRateLimitConfig(platform.settings));
   const [name, setName] = useState("");
   const [googleProjectId, setGoogleProjectId] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [checkingId, setCheckingId] = useState<string | null>(null);
+  const [checkingAll, setCheckingAll] = useState(false);
+  const [checkProgress, setCheckProgress] = useState<GeminiProjectsCheckProgress | null>(null);
+  const [checkSummary, setCheckSummary] = useState<GeminiProjectsBatchCheckSummary | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const mountedRef = useRef(true);
+  const checkAbortRef = useRef<AbortController | null>(null);
 
   const reload = useCallback(async () => {
     await migrateLegacyGeminiKey(platform.secrets, platform.settings);
-    const list = releaseExpiredCooldowns(platform.settings, Date.now());
-    setProjects(list);
+    const list = loadGeminiProjects(platform.settings);
+    if (mountedRef.current) setProjects(list);
   }, [platform.secrets, platform.settings]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void reload();
+    return () => {
+      mountedRef.current = false;
+      checkAbortRef.current?.abort();
+      checkAbortRef.current = null;
+    };
   }, [reload]);
 
-  const nowMs = Date.now();
-  const activeProject = selectAvailableProject(projects, nowMs);
+  const activeProject = selectAvailableProject(projects);
+  const hasEnabledProjects = projects.some((p) => p.enabled && p.status !== "disabled");
 
   async function onAdd() {
     if (!apiKey.trim()) return;
@@ -171,21 +181,100 @@ function GeminiTtsProjectsSettings() {
     }
   }
 
+  function onCancelCheck() {
+    checkAbortRef.current?.abort();
+  }
+
   async function onCheck(id: string) {
+    if (isAnyTtsActivityRunning()) {
+      setFeedback({ ok: false, text: t("geminiProjectsCheckBusyNotice") });
+      return;
+    }
+    const ctrl = new AbortController();
+    checkAbortRef.current = ctrl;
     setCheckingId(id);
     setFeedback(null);
     try {
-      const res = await checkGeminiProject(platform.tts, platform.settings, id);
+      const res = await checkGeminiProject(platform.tts, platform.settings, id, undefined, {
+        isTtsBusy: isTtsGenerationRunning,
+        signal: ctrl.signal,
+        sleep: platform.sleep,
+      });
+      if (!mountedRef.current) return;
       await reload();
+      if (!mountedRef.current) return;
       if (res.ok) {
         setFeedback({ ok: true, text: t("geminiProjectCheckOk") });
-      } else if (res.error) {
-        setFeedback({ ok: false, text: err(res.error) });
+      } else {
+        const catText = t(CHECK_CATEGORY_KEY[res.category]);
+        const detail = res.error?.message ? ` (${res.error.message})` : "";
+        setFeedback({ ok: false, text: `${catText}${detail}` });
       }
     } catch (e) {
-      setFeedback({ ok: false, text: err(e) });
+      if (!mountedRef.current) return;
+      if (e instanceof TtsCancelled) {
+        setProjects(loadGeminiProjects(platform.settings));
+        setFeedback({ ok: true, text: t("geminiProjectsCheckCancelled") });
+      } else if (e instanceof TtsBusyError) {
+        setFeedback({ ok: false, text: t("geminiProjectsCheckBusyNotice") });
+      } else {
+        setFeedback({ ok: false, text: err(e) });
+      }
     } finally {
-      setCheckingId(null);
+      if (checkAbortRef.current === ctrl) {
+        checkAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setCheckingId(null);
+      }
+    }
+  }
+
+  async function onCheckAllProjects() {
+    if (isAnyTtsActivityRunning()) {
+      setFeedback({ ok: false, text: t("geminiProjectsCheckBusyNotice") });
+      return;
+    }
+    const ctrl = new AbortController();
+    checkAbortRef.current = ctrl;
+    setCheckingAll(true);
+    setFeedback(null);
+    setCheckSummary(null);
+    setCheckProgress(null);
+    try {
+      const summary = await checkAllGeminiProjects({
+        transport: platform.tts,
+        settings: platform.settings,
+        secrets: platform.secrets,
+        isTtsBusy: isTtsGenerationRunning,
+        signal: ctrl.signal,
+        sleep: platform.sleep,
+        onProgress: (prog) => {
+          if (mountedRef.current) setCheckProgress(prog);
+        },
+      });
+      if (!mountedRef.current) return;
+      setProjects(summary.projects);
+      setCheckSummary(summary);
+    } catch (e) {
+      if (!mountedRef.current) return;
+      if (e instanceof TtsCancelled) {
+        setProjects(loadGeminiProjects(platform.settings));
+        setCheckSummary(null);
+        setFeedback({ ok: true, text: t("geminiProjectsCheckCancelled") });
+      } else if (e instanceof TtsBusyError) {
+        setFeedback({ ok: false, text: t("geminiProjectsCheckBusyNotice") });
+      } else {
+        setFeedback({ ok: false, text: err(e) });
+      }
+    } finally {
+      if (checkAbortRef.current === ctrl) {
+        checkAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setCheckingAll(false);
+        setCheckProgress(null);
+      }
     }
   }
 
@@ -219,22 +308,125 @@ function GeminiTtsProjectsSettings() {
     if (!p.enabled || p.status === "disabled") {
       return { label: t("geminiProjectStatusDisabled"), cls: "badge muted" };
     }
-    if (isProjectInCooldown(p, nowMs) || p.status === "quota_exhausted" || p.status === "rate_limited") {
-      return { label: t("geminiProjectStatusCooldown"), cls: "badge warn" };
+    if (p.lastCheckCategory) {
+      const cls = p.lastCheckCategory === "available" ? "badge" : "badge warn";
+      return { label: t(CHECK_CATEGORY_KEY[p.lastCheckCategory]), cls };
     }
-    if (p.status === "auth_error" || p.status === "unavailable") {
-      return { label: t("geminiProjectStatusError"), cls: "badge warn" };
+    if (p.status === "available") {
+      return {
+        label: activeProject?.id === p.id ? t("geminiProjectStatusActive") : t("geminiCheckCatAvailable"),
+        cls: "badge",
+      };
+    }
+    if (p.status === "quota_exhausted") {
+      return { label: t("geminiCheckCatQuota"), cls: "badge warn" };
+    }
+    if (p.status === "rate_limited") {
+      return { label: t("geminiCheckCatRateLimit"), cls: "badge warn" };
+    }
+    if (p.status === "auth_error") {
+      return { label: t("geminiCheckCatAuth"), cls: "badge warn" };
+    }
+    if (p.status === "unavailable") {
+      return { label: t("geminiCheckCatUnknown"), cls: "badge warn" };
     }
     if (activeProject?.id === p.id) {
       return { label: t("geminiProjectStatusActive"), cls: "badge" };
     }
-    return { label: t("geminiProjectStatusWaiting"), cls: "badge muted" };
+    return { label: t("geminiProjectStatusUnchecked"), cls: "badge muted" };
   }
+
+  const checkPct =
+    checkProgress && checkProgress.total > 0
+      ? Math.min(100, Math.round((checkProgress.current / checkProgress.total) * 100))
+      : 0;
+  const ttsBusyNow = isTtsGenerationRunning();
 
   return (
     <div className="field" data-testid="gemini-projects-section">
-      <h2>{t("geminiProjectsTitle")}</h2>
+      <div className="row between wrap">
+        <h2 style={{ margin: 0 }}>{t("geminiProjectsTitle")}</h2>
+        <div className="row wrap">
+          <button
+            className="btn"
+            data-testid="check-all-gemini-projects-btn"
+            disabled={!hasEnabledProjects || checkingAll || checkingId !== null || ttsBusyNow}
+            onClick={() => void onCheckAllProjects()}
+          >
+            {checkingAll ? t("geminiProjectsCheckingAll") : t("geminiProjectsCheckAllBtn")}
+          </button>
+          {(checkingAll || checkingId !== null) && (
+            <button
+              className="btn"
+              data-testid="cancel-check-gemini-projects-btn"
+              onClick={onCancelCheck}
+            >
+              {t("cancel")}
+            </button>
+          )}
+        </div>
+      </div>
       <p className="muted small">{t("geminiProjectsIntro")}</p>
+      <small className="muted">{t("geminiProjectsCheckHint")}</small>
+
+      {ttsBusyNow && (
+        <p className="error small" role="alert" style={{ marginTop: 6 }}>
+          {t("geminiProjectsCheckBusyNotice")}
+        </p>
+      )}
+
+      {checkingAll && checkProgress && (
+        <div style={{ marginTop: 8 }} data-testid="gemini-projects-check-progress">
+          <p className="small" role="status" style={{ margin: "0 0 4px" }}>
+            {t("geminiProjectsCheckProgress", {
+              done: checkProgress.current,
+              total: checkProgress.total,
+              name: checkProgress.currentProjectName,
+            })}
+          </p>
+          <div className="progress-bar">
+            <div className="progress-fill" style={{ width: `${checkPct}%` }} />
+          </div>
+        </div>
+      )}
+
+      {checkSummary && !checkingAll && (
+        <div className="card panel" style={{ marginTop: 8, marginBottom: 10 }} data-testid="gemini-projects-check-summary">
+          <div className="row between wrap">
+            <strong className="small">
+              {t("geminiProjectsCheckSummary", {
+                total: checkSummary.totalGroupsChecked,
+                available: checkSummary.availableGroups,
+              })}
+            </strong>
+            <span className="muted small">
+              {t("geminiProjectLastChecked", { time: formatCheckTimestamp(checkSummary.checkedAt) })}
+            </span>
+          </div>
+          {checkSummary.results.map((r) => (
+            <div
+              key={r.groupKey}
+              className="row between wrap"
+              style={{ marginTop: 6, paddingTop: 6, borderTop: "1px solid var(--line)" }}
+              data-testid={`gemini-check-result-${r.projectId}`}
+            >
+              <div className="row wrap">
+                <strong className="small">{r.projectName}</strong>
+                {r.googleProjectId && (
+                  <span className="badge muted">{t("geminiProjectGroupTag", { gid: r.googleProjectId })}</span>
+                )}
+                {r.memberProjectIds.length > 1 && (
+                  <span className="muted small">({t("geminiProjectGroupMembers", { n: r.memberProjectIds.length })})</span>
+                )}
+              </div>
+              <div className="row wrap">
+                <span className={r.ok ? "badge" : "badge warn"}>{t(CHECK_CATEGORY_KEY[r.category])}</span>
+                {r.errorMessage && <small className="muted">{r.errorMessage}</small>}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {projects.length === 0 ? (
         <p className="muted small">{t("geminiProjectEmpty")}</p>
@@ -242,7 +434,6 @@ function GeminiTtsProjectsSettings() {
         <div className="card panel" style={{ marginBottom: 10 }}>
           {projects.map((p) => {
             const st = statusBadge(p);
-            const cooling = isProjectInCooldown(p, nowMs);
             return (
               <div
                 key={p.id}
@@ -255,27 +446,32 @@ function GeminiTtsProjectsSettings() {
                     <strong>{p.name}</strong>
                     <span className={st.cls}>{st.label}</span>
                     <code className="small">{p.maskedKey}</code>
+                    {p.googleProjectId && (
+                      <span className="badge muted">{t("geminiProjectGroupTag", { gid: p.googleProjectId })}</span>
+                    )}
                   </div>
                   <small className="muted">
                     {t("geminiProjectUsage", {
                       used: p.successfulRequestsInCycle,
                     })}
-                    {cooling && p.cooldownUntil
-                      ? ` · ${t("geminiProjectCooldownUntil", {
-                          time: formatCooldownTime(p.cooldownUntil),
-                          left: formatCooldownRemaining(p.cooldownUntil, nowMs, uiLang),
-                        })}`
+                    {p.lastCheckedAt
+                      ? ` · ${t("geminiProjectLastChecked", { time: formatCheckTimestamp(p.lastCheckedAt) })}`
                       : ""}
+                    {p.lastError ? ` · ${p.lastError}` : ""}
                   </small>
                 </div>
                 <div className="row wrap">
-                  <button className="btn" disabled={checkingId === p.id || !p.enabled} onClick={() => void onCheck(p.id)}>
+                  <button
+                    className="btn"
+                    disabled={checkingAll || checkingId === p.id || !p.enabled || ttsBusyNow}
+                    onClick={() => void onCheck(p.id)}
+                  >
                     {checkingId === p.id ? t("geminiProjectChecking") : t("geminiProjectCheckBtn")}
                   </button>
-                  <button className="btn" onClick={() => onToggle(p)}>
+                  <button className="btn" disabled={checkingAll} onClick={() => onToggle(p)}>
                     {p.enabled ? t("geminiProjectDisableBtn") : t("geminiProjectEnableBtn")}
                   </button>
-                  <button className="btn" onClick={() => void onRemove(p)}>
+                  <button className="btn" disabled={checkingAll} onClick={() => void onRemove(p)}>
                     {t("geminiProjectDeleteBtn")}
                   </button>
                 </div>
