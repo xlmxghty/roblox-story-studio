@@ -3,7 +3,7 @@ import { promises as fsp } from "node:fs";
 import path from "node:path";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { App } from "../src/app/App";
 import { AppProvider } from "../src/app/context";
 import type { PickedFile } from "../src/core/types";
@@ -24,6 +24,11 @@ function mount(platform: Platform, lang: "ru" | "en") {
     </AppProvider>,
   );
 }
+
+vi.mock("../src/app/characterImage", async (original) => ({
+  ...(await original<typeof import("../src/app/characterImage")>()),
+  isTransparentPng: async () => true, // jsdom has no native image decoder
+}));
 
 describe("UI: full foundation flow (Russian interface)", () => {
   it("create project with DOCX + image, reopen it, edit text with autosave, add and replace characters", async () => {
@@ -92,6 +97,12 @@ describe("UI: full foundation flow (Russian interface)", () => {
     queue.push([fixture("hero.jpg")]);
     await user.click(screen.getAllByRole("button", { name: "Заменить изображение" })[0]!);
     await screen.findByText(/Прежних оригиналов на диске: 1/);
+    queue.push([fixture("hero.jpg")], [fixture("hero.png")]);
+    const importButton = screen.getAllByRole("button", { name: "Загрузить прозрачный PNG" })[0]!;
+    await user.click(importButton);
+    await screen.findByText(/Выберите PNG/);
+    await user.click(importButton);
+    await screen.findByRole("button", { name: "Вернуть оригинал" });
     // remove with confirmation keeps the file
     await user.click(screen.getAllByRole("button", { name: "Убрать" })[1]!);
     await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "OK" }));
@@ -108,6 +119,9 @@ describe("UI: full foundation flow (Russian interface)", () => {
     await screen.findByRole("tab", { name: /Сценарий/ });
     const reopened = (await screen.findByLabelText("Текст истории")) as HTMLTextAreaElement;
     expect(reopened.value).toMatch(/Конец\.$/);
+    await user.click(screen.getByRole("tab", { name: /Персонажи/ }));
+    await user.click(await screen.findByRole("button", { name: "Вернуть оригинал" }));
+    await waitFor(() => expect(screen.queryByText("Вернуть оригинал")).toBeNull());
     again.unmount();
   });
 

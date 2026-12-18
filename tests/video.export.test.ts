@@ -1,3 +1,5 @@
+import { unlink } from "node:fs/promises";
+import { loadCharacterImage } from "../src/app/characterImage";
 import { deflateSync } from "node:zlib";
 import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -382,6 +384,45 @@ describe("Video MP4 export engine (Stage V3)", () => {
     const idx = (Math.floor(height / 2) * width + Math.floor(width / 2)) * 3;
     return [raw[idx]!, raw[idx + 1]!, raw[idx + 2]!];
   }
+
+  it("round-trips a PNG by stable id across two scenes without changing timing or SRT", async () => {
+    const { repo, proj, analysis, audioManifest, bgManifest } = await seedReadyProject();
+    const original = proj.data.characters[0]!;
+    const { dir } = proj;
+    analysis.characters[1]!.imageCharacterId = original.id;
+    const build = (project: typeof proj.data) =>
+      buildVideoTimeline({ project, analysis, audioManifest, backgroundManifest: bgManifest });
+    const before = build(proj.data);
+    expect(before.scenes).toHaveLength(2);
+    const bytes = makeRgbaPng(32, 32, [255, 20, 10, 128]);
+    const decode = async (input: Uint8Array) => ({
+      asset: { element: {} as HTMLImageElement, width: 32, height: 32, hasAlpha: input.length === bytes.length },
+      revoke: () => {},
+    });
+    const selected = async (c: typeof original) => (await loadCharacterImage(repo, dir, c, decode)).asset.hasAlpha;
+    expect(await selected(original)).toBe(false);
+    delete original.cutout;
+    expect(await selected(original)).toBe(false);
+    await repo.setCharacterCutout(dir, original.id, { name: "pose.png", bytes });
+    await repo.renameCharacter(dir, original.id, "Renamed");
+    const { data } = await repo.load(dir);
+    const c = data.characters[0]!;
+    expect(c).toMatchObject({ id: original.id, image: original.image, previousImages: original.previousImages });
+    expect(await repo.readBytes(dir, c.cutout!.file)).toEqual(bytes);
+    expect(await selected(c)).toBe(true);
+    const after = build(data);
+    expect(after.scenes).toEqual(before.scenes);
+    expect(generateSrt(after)).toEqual(generateSrt(before));
+    const fallback = await loadCharacterImage(repo, dir, c, async (input) => {
+      if (input.length === bytes.length) throw new Error("decode failed");
+      return decode(input);
+    });
+    expect(fallback.asset.hasAlpha).toBe(false);
+    await unlink(join(dir, c.cutout!.file));
+    expect(await selected(c)).toBe(false);
+    await repo.setCharacterCutout(dir, c.id, null);
+    expect((await repo.load(dir)).data.characters[0]!.cutout).toBeNull();
+  });
 
   it.skipIf(!existsSync(ffmpegBin) || !existsSync(ffprobeBin))(
     "live macOS FFmpeg regression: 16:9 and 9:16 RGBA PNGs with multi-scene fade transitions decode to bright non-black scene pixels",

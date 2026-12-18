@@ -1,3 +1,4 @@
+import { loadCharacterImage, loadHtmlImageFromBytes } from "./characterImage";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Analysis } from "../core/analysis/types";
 import { inspectLineAudioStatus, type LineAudioStatus } from "../core/audio/cache";
@@ -9,8 +10,8 @@ import type { ChapterManifest } from "../core/chapters/types";
 import { join } from "../core/fs";
 import type { StoryBible } from "../core/generator/types";
 import { slugify } from "../core/repository";
-import type { ImageMime, ProjectData } from "../core/types";
-import { detectImageHasAlpha, renderVideoFrame, type LoadedImageAsset } from "../core/video/compositor";
+import type { ProjectData } from "../core/types";
+import { renderVideoFrame, type LoadedImageAsset } from "../core/video/compositor";
 import { exportProjectVideo } from "../core/video/exporter";
 import { computeFrameLayout, type LayoutCharacterInput } from "../core/video/layout";
 import { generateSrt } from "../core/video/srt";
@@ -37,50 +38,6 @@ const TAB_BUTTON_KEY: Record<ReadinessTargetTab, Key> = {
   audio: "videoGoAudio",
   characters: "videoGoCharacters",
 };
-
-interface DecodedImageHandle {
-  asset: LoadedImageAsset;
-  revoke: () => void;
-}
-
-function loadHtmlImageFromBytes(bytes: Uint8Array, mime: ImageMime): Promise<DecodedImageHandle> {
-  return new Promise((resolve, reject) => {
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
-    const url = URL.createObjectURL(new Blob([copy], { type: mime }));
-    let revoked = false;
-    const revoke = () => {
-      if (revoked) return;
-      revoked = true;
-      URL.revokeObjectURL(url);
-    };
-    const img = new Image();
-    img.decoding = "async";
-    img.onload = () => {
-      const finalize = () => {
-        const width = img.naturalWidth || img.width || 0;
-        const height = img.naturalHeight || img.height || 0;
-        if (width <= 0 || height <= 0) {
-          revoke();
-          reject(new Error("Decoded image has zero dimensions"));
-          return;
-        }
-        const hasAlpha = detectImageHasAlpha(img, mime);
-        resolve({ asset: { element: img, width, height, hasAlpha }, revoke });
-      };
-      if (typeof img.decode === "function") {
-        img.decode().then(finalize, finalize);
-      } else {
-        finalize();
-      }
-    };
-    img.onerror = () => {
-      revoke();
-      reject(new Error("Failed to decode image"));
-    };
-    img.src = url;
-  });
-}
 
 function hasRealCanvas2d(): boolean {
   if (typeof document === "undefined") return false;
@@ -186,7 +143,7 @@ export function VideoTab(props: {
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const charSignature = useMemo(
-    () => data.characters.map((c) => `${c.id}:${c.image.sha256}`).join("|"),
+    () => data.characters.map((c) => `${c.id}:${c.image.sha256}:${c.cutout?.sha256 ?? ""}`).join("|"),
     [data.characters],
   );
   const charactersRef = useRef(data.characters);
@@ -243,7 +200,7 @@ export function VideoTab(props: {
 
         const initialCharAlpha: Record<string, boolean> = {};
         for (const ch of charactersRef.current) {
-          if (ch.image.mime === "image/jpeg") {
+          if (!ch.cutout && ch.image.mime === "image/jpeg") {
             initialCharAlpha[ch.id] = false;
           }
         }
@@ -257,6 +214,7 @@ export function VideoTab(props: {
         setAudioFileExists(nextAudioExists);
         setLineAudioStatuses(nextAudioStatuses);
         setBackgroundFileExists(nextBgExists);
+        setCharAssets({});
         setCharHasAlpha(initialCharAlpha);
       })
       .catch((e) => {
@@ -297,9 +255,7 @@ export function VideoTab(props: {
     }
 
     for (const ch of charactersRef.current) {
-      void repo
-        .readBytes(dir, ch.image.file)
-        .then((bytes) => loadHtmlImageFromBytes(bytes, ch.image.mime))
+      void loadCharacterImage(repo, dir, ch)
         .then((handle) => {
           if (!alive) {
             handle.revoke();
@@ -519,9 +475,7 @@ export function VideoTab(props: {
         const existing = resolvedCharAssets[ch.id];
         if (existing && existing.width > 0 && existing.height > 0) continue;
         loadJobs.push(
-          repo
-            .readBytes(dir, ch.image.file)
-            .then((bytes) => loadHtmlImageFromBytes(bytes, ch.image.mime))
+          loadCharacterImage(repo, dir, ch)
             .then((handle) => {
               tempRevokers.push(handle.revoke);
               resolvedCharAssets[ch.id] = handle.asset;

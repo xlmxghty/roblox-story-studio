@@ -8,6 +8,7 @@ import { join } from "../core/fs";
 import { importScriptFile } from "../core/textImport";
 import type { Character, LoadedProject, ProjectData } from "../core/types";
 import { useApp } from "./context";
+import { isTransparentPng, loadCharacterImage } from "./characterImage";
 import { useProjectImage } from "./hooks";
 import { Segmented } from "./Segmented";
 import { baseName } from "./NewProjectScreen";
@@ -23,12 +24,30 @@ function CharacterCard(props: {
   dir: string;
   c: Character;
   onRename: (name: string) => void;
+  onCutout: (clear: boolean) => void;
   onReplace: () => void;
   onRemove: () => void;
 }) {
-  const { t } = useApp();
+  const { t, repo } = useApp();
   const { c } = props;
-  const url = useProjectImage(props.dir, c.image.file, c.image.mime);
+  const originalUrl = useProjectImage(props.dir, c.cutout ? undefined : c.image.file, c.image.mime);
+  const [preview, setPreview] = useState<string | null>(null);
+  useEffect(() => {
+    if (!c.cutout) return;
+    let alive = true;
+    let revoke: (() => void) | undefined;
+    setPreview(null);
+    void loadCharacterImage(repo, props.dir, c).then((handle) => {
+      if (!alive) return handle.revoke();
+      revoke = handle.revoke;
+      setPreview(handle.asset.element.src);
+    }).catch(() => { /* Both images unavailable. */ });
+    return () => {
+      alive = false;
+      revoke?.();
+    };
+  }, [repo, props.dir, c]);
+  const url = c.cutout ? preview : originalUrl;
   const [name, setName] = useState(c.name);
   useEffect(() => setName(c.name), [c.name]);
   const commit = () => {
@@ -49,7 +68,10 @@ function CharacterCard(props: {
           {t("imageInfo", { type: c.image.mime.replace("image/", "").toUpperCase(), kb: Math.max(1, Math.round(c.image.bytes / 1024)) })}
         </p>
         {c.previousImages.length > 0 && <p className="muted small">{t("previousImagesKept", { n: c.previousImages.length })}</p>}
-        <div className="row">
+        {c.cutout && <p className="small">PNG · {c.cutout.originalName}</p>}
+        <div className="row" style={{ flexWrap: "wrap" }}>
+          <button className="btn" onClick={() => props.onCutout(false)}>{t("importCutout")}</button>
+          {c.cutout && <button className="btn" onClick={() => props.onCutout(true)}>{t("useOriginal")}</button>}
           <button className="btn" onClick={props.onReplace}>
             {t("replaceImage")}
           </button>
@@ -187,6 +209,19 @@ export function ProjectScreen(props: {
         assertValidImage(f.name, f.bytes);
         setData(await repo.addCharacter(dir, baseName(f.name), f));
       }
+    });
+  }
+
+  async function changeCutout(c: Character, clear: boolean) {
+    await guard(async () => {
+      const file = clear ? null : (await platform.pickFiles("images", false))[0];
+      if (file === undefined) return;
+      if (file && (assertValidImage(file.name, file.bytes).ext !== "png" ||
+          !(await isTransparentPng(file.bytes).catch(() => false)))) {
+        setMessage(t("invalidCutout"));
+        return;
+      }
+      setData(await repo.setCharacterCutout(dir, c.id, file));
     });
   }
 
@@ -470,6 +505,7 @@ export function ProjectScreen(props: {
                 dir={dir}
                 c={c}
                 onRename={(name) => void guard(async () => setData(await repo.renameCharacter(dir, c.id, name)))}
+                onCutout={(clear) => void changeCutout(c, clear)}
                 onReplace={() => void replaceImage(c)}
                 onRemove={() => void removeCharacter(c)}
               />

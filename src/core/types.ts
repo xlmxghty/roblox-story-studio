@@ -26,8 +26,8 @@ export interface Character {
   image: CharacterImage;
   /** Earlier originals kept on disk after "replace image". */
   previousImages: CharacterImage[];
-  /** Filled by the background-removal step (stage 4). Separate from the original. */
-  cutout: null;
+  /** Optional manually imported transparent PNG. */
+  cutout?: CharacterImage | null;
 }
 
 export interface ScriptMeta {

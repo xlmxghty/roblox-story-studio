@@ -741,6 +741,29 @@ export class ProjectRepository {
     });
   }
 
+  async setCharacterCutout(dir: string, characterId: string, file: PickedFile | null): Promise<ProjectData> {
+    return this.update(dir, async (d) => {
+      const c = d.characters.find((x) => x.id === characterId);
+      if (!c) return;
+      if (!file) {
+        c.cutout = null;
+        return;
+      }
+      // Pixel transparency is checked by the browser before saving.
+      if (assertValidImage(file.name, file.bytes).ext !== "png") throw new Error("Expected PNG");
+      const sha256 = await sha256Hex(file.bytes);
+      await this.fs.mkdirp(join(dir, "characters/cutouts"));
+      const rel = `characters/cutouts/${sha256}.png`;
+      const path = join(dir, rel);
+      if (!(await this.fs.exists(path))) await this.fs.writeBytes(path, file.bytes);
+      else if (await sha256Hex(await this.fs.readBytes(path)) !== sha256) throw new Error("PNG checksum mismatch");
+      c.cutout = {
+        file: rel, mime: "image/png", sha256, bytes: file.bytes.length,
+        originalName: basename(file.name), addedAt: this.iso(),
+      };
+    });
+  }
+
   renameCharacter(dir: string, characterId: string, name: string): Promise<ProjectData> {
     return this.update(dir, (d) => {
       const c = d.characters.find((x) => x.id === characterId);
