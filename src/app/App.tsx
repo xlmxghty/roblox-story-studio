@@ -1,3 +1,4 @@
+import { Pilots } from "./Pilots";
 import { useState } from "react";
 import { useApp } from "./context";
 import { GenerateStoryScreen } from "./GenerateStoryScreen";
@@ -7,6 +8,7 @@ import { ProjectsScreen } from "./ProjectsScreen";
 import { SettingsScreen } from "./SettingsScreen";
 
 type View =
+  | { name: "pilots" }
   | { name: "projects" }
   | { name: "new" }
   | { name: "generate" }
@@ -30,11 +32,15 @@ export function App() {
         <button className={inProjects ? "nav active" : "nav"} onClick={() => go({ name: "projects" })}>
           {t("navProjects")}
         </button>
+        <button className={view.name === "pilots" ? "nav active" : "nav"} onClick={() => go({ name: "pilots" })}>
+          {t("navPilots")}
+        </button>
         <button className={view.name === "settings" ? "nav active" : "nav"} onClick={() => go({ name: "settings" })}>
           {t("navSettings")}
         </button>
       </aside>
       <main className="content">
+        {view.name === "pilots" && <Pilots />}
         {view.name === "projects" && (
           <ProjectsScreen
             key={listKey}

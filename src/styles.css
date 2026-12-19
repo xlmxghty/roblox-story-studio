@@ -110,3 +110,14 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .video-chip-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .video-issues-list { display: flex; flex-direction: column; gap: 8px; }
 .video-issue-row { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); }
+
+.pilots { max-width: 1100px; }
+.pilots p { color: var(--muted); }
+.pilots [role="alert"] { color: var(--danger); }
+.pilots form { margin: 20px 0; padding: 18px; }
+.pilots input { margin-top: 6px; }
+.pilot-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); align-items: end; gap: 14px; margin: 16px 0; }
+.pilots table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.pilots :is(th, td) { text-align: right; padding: 10px; border-bottom: 1px solid var(--line); }
+.pilots th:first-child { text-align: left; min-width: 120px; overflow-wrap: anywhere; }
+.pilots thead { font-size: 13px; color: var(--muted); }
