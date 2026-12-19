@@ -72,6 +72,10 @@ pub struct VideoExportProgressEvent {
 #[serde(rename_all = "camelCase")]
 pub struct VideoExportSegmentSpec {
     pub frame_rel_path: String,
+    #[serde(default)]
+    pub motion_steps: u32,
+    #[serde(default)]
+    pub motion_step_ms: u32,
     pub audio_file: Option<String>,
     pub duration_ms: u64,
     #[allow(dead_code)]
@@ -670,8 +674,26 @@ fn run_export_blocking(
             total_audio_frames += written_frames;
             let exact_seg_sec = (written_frames as f64) / (TARGET_SAMPLE_RATE as f64);
             let rel_posix = safe_frame.to_string_lossy().replace('\\', "/");
+            // Split only the visual hold. Audio has already been written once, at its exact length.
+            let mut remaining_sec = exact_seg_sec;
+            if seg.motion_steps > 0 {
+                let step_sec = f64::from(seg.motion_step_ms) / 1000.0;
+                if seg.motion_steps > 10 || seg.motion_step_ms != 40
+                    || step_sec * f64::from(seg.motion_steps) >= exact_seg_sec
+                {
+                    return Err(fail("io", "Invalid opening motion duration"));
+                }
+                for step in 0..seg.motion_steps {
+                    let rel = format!("{rel_posix}.{step}.png");
+                    validate_png_file(&temp_dir.join(&rel))
+                        .map_err(|reason| fail("io", format!("Invalid motion frame: {reason}")))?;
+                    concat_lines.push(format!("file '{rel}'"));
+                    concat_lines.push(format!("duration {step_sec:.6}"));
+                    remaining_sec -= step_sec;
+                }
+            }
             concat_lines.push(format!("file '{rel_posix}'"));
-            concat_lines.push(format!("duration {exact_seg_sec:.6}"));
+            concat_lines.push(format!("duration {remaining_sec:.6}"));
             last_frame_rel = Some(rel_posix);
 
             if idx % 10 == 0 || idx + 1 == plan.segments.len() {

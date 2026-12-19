@@ -1,3 +1,4 @@
+import { openingMotion, pushInsByLine } from "../core/video/motion";
 import { reactionsByLine } from "../core/video/reactions";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Analysis } from "../core/analysis/types";
@@ -27,7 +28,7 @@ import type {
   TrailerPhase,
 } from "../core/shorts/types";
 import type { ProjectData } from "../core/types";
-import { renderVideoFrame, type LoadedImageAsset } from "../core/video/compositor";
+import { previewFrame, type LoadedImageAsset } from "../core/video/compositor";
 import { exportProjectVideo } from "../core/video/exporter";
 import { computeFrameLayout, type LayoutCharacterInput } from "../core/video/layout";
 import { generateSrt } from "../core/video/srt";
@@ -327,6 +328,8 @@ export function ShortsPanel(props: {
     !trailerTimeline || trailerTimeline.lines.length === 0
       ? 0
       : Math.max(0, Math.min(trailerTimeline.lines.length - 1, selectedLineIdx));
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const motions = useMemo(() => pushInsByLine(data, analysis), [data.scenePushIns, analysis]);
   const reactions = useMemo(() => reactionsByLine(data, analysis), [data, analysis]);
   const currentLine = trailerTimeline?.lines[clampedIdx] ?? null;
   const currentScene =
@@ -384,13 +387,15 @@ export function ShortsPanel(props: {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const bgAsset = currentScene ? (bgAssets[currentScene.locationId] ?? null) : null;
-    renderVideoFrame(canvas, frameLayout, {
+    return previewFrame(canvas, frameLayout, {
+      pushIn: currentLine && currentLine.lineId === currentScene?.lines[0]?.lineId
+        ? openingMotion(motions.get(currentLine.lineId), currentLine) : undefined,
       background: bgAsset,
       characters: frameCharAssets,
       reactions: currentLine ? reactions.get(currentLine.lineId) : undefined,
       missingBackgroundLabel: t("videoMissingBgCanvas"),
-    });
-  }, [mode, frameLayout, frameCharAssets, currentScene, currentLine, reactions, bgAssets, t]);
+    }, audioRef.current);
+  }, [motions, mode, previewAudioUrl, frameLayout, frameCharAssets, currentScene, currentLine, reactions, bgAssets, t]);
 
   function formatSpoilerReasons(cats: SpoilerCategory[]): string {
     return cats.map((c) => t(SPOILER_CAT_KEY[c])).join(", ");
@@ -817,7 +822,7 @@ export function ShortsPanel(props: {
                     {t("videoNextLineBtn")} →
                   </button>
                 </div>
-                {previewAudioUrl && <audio controls src={previewAudioUrl} style={{ height: 34 }} />}
+                {previewAudioUrl && <audio ref={audioRef} controls src={previewAudioUrl} style={{ height: 34 }} />}
               </div>
             </div>
           )}

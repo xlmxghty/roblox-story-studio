@@ -184,6 +184,18 @@ describe("UI: Video tab (Stage V1 + V2)", () => {
         { firstLineId: l1.id, characterId: l1.speakerId, mark: "!" },
       ]);
 
+      const zoom = () => screen.getByLabelText("Лёгкое приближение в начале сцены — Арина") as HTMLInputElement;
+      expect(zoom().checked).toBe(false);
+      await user.click(zoom());
+      await waitFor(() => expect(zoom().checked).toBe(true));
+      expect((await repo.load(proj.dir)).data.scenePushIns).toEqual([
+        { firstLineId: l1.id, characterId: l1.speakerId },
+      ]);
+      await user.click(zoom());
+      await waitFor(() => expect(zoom().checked).toBe(false));
+      expect((await repo.load(proj.dir)).data.scenePushIns).toBeUndefined();
+      expect(reaction().value).toBe("!");
+
       // 2. Navigate between lines and scenes
       expect(within(videoTab).getByTestId("video-line-counter").textContent).toContain("1 / 3");
       await user.click(within(videoTab).getByRole("button", { name: /Следующая/i }));

@@ -48,6 +48,7 @@ export interface SceneReaction {
 }
 
 export interface ProjectData {
+  scenePushIns?: { firstLineId: string; characterId: string }[];
   sceneReactions?: SceneReaction[];
   schemaVersion: number;
   id: string;

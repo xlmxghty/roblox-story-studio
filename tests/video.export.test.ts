@@ -1,3 +1,4 @@
+import { openingMotion, pushInScale } from "../src/core/video/motion";
 import { reactionsByLine } from "../src/core/video/reactions";
 import { unlink } from "node:fs/promises";
 import { loadCharacterImage } from "../src/app/characterImage";
@@ -127,6 +128,39 @@ async function seedReadyProject(format: "16:9" | "9:16" = "16:9") {
 
   return { p, repo, proj, analysis, audioManifest, bgManifest, timeline, wav1, wav2, l1, l2 };
 }
+
+describe("Scene opening motion", () => {
+  it("keeps the anchor inside the original slot and caps motion to the first beat", async () => {
+    const { timeline } = await seedReadyProject();
+    const ids = new Set(["test"]);
+    const line = timeline.lines[0]!;
+    expect(openingMotion(undefined, line)).toBeUndefined();
+    expect(openingMotion(ids, { ...line, audioDurationMs: 79 })).toBeUndefined();
+    expect(openingMotion(ids, { ...line, audioDurationMs: 120 })?.steps).toBe(2);
+    expect([0, 5, 10, 11].map(step => pushInScale(step, 10))).toEqual([0.88, 0.97, 1, 1]);
+  });
+
+  it.each(["16:9", "9:16"] as const)("only animates the selected opening and retains the WAV and pause in %s", async fmt => {
+    const { p, proj, analysis, timeline, l1 } = await seedReadyProject(fmt);
+    const steps: (number | undefined)[] = [];
+    const png = makePng(timeline.width, timeline.height, 42);
+    await exportProjectVideo({
+      dir: proj.dir,
+      project: { ...proj.data, scenePushIns: [{ firstLineId: l1.id, characterId: l1.speakerId! }] },
+      analysis, timeline, outputPath: join(proj.dir, "renders", "zoom.mp4"),
+      quality: "standard", subtitlePosition: "above_speaker", fs: nodeFs,
+      transport: p.videoExport!, bgAssets: {}, charAssets: {}, charHasAlpha: {},
+      renderSegmentPng: async (_, step) => { steps.push(step); return png; },
+    });
+    expect(steps).toEqual([0,1,2,3,4,5,6,7,8,9,undefined,undefined,undefined]);
+    const plan = p.videoExportCalls[0]!;
+    expect(plan.segments.map(s => [s.durationMs, s.motionSteps, Boolean(s.audioFile)])).toEqual([
+      [2000, 10, true], [600, undefined, false], [1000, undefined, true],
+    ]);
+    expect(plan.segments[0]?.motionStepMs).toBe(40);
+    expect(plan.fadeBoundariesMs).toEqual([2600]);
+  });
+});
 
 describe("Video MP4 export engine (Stage V3)", () => {
   it("exports 16:9 and 9:16 with exact segment durations, fade boundaries, Cyrillic SRT sync, and cleans up temp dir", async () => {

@@ -717,6 +717,17 @@ export class ProjectRepository {
     });
   }
 
+  setScenePushIn(dir: string, firstLineId: string, characterId: string, enabled: boolean): Promise<ProjectData> {
+    return this.update(dir, (d) => {
+      const next = (d.scenePushIns ?? []).filter(
+        (r) => r.firstLineId !== firstLineId || r.characterId !== characterId,
+      );
+      if (enabled) next.push({ firstLineId, characterId });
+      if (next.length) d.scenePushIns = next;
+      else delete d.scenePushIns;
+    });
+  }
+
   setSceneReaction(
     dir: string, firstLineId: string, characterId: string, mark: SceneReaction["mark"] | null,
   ): Promise<ProjectData> {

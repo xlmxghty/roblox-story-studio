@@ -1,3 +1,4 @@
+import { pushInScale, STEP_MS, type PushIn } from "./motion";
 import type { ReactionMarks } from "./reactions";
 import { computeCoverCrop, type CharacterSlotLayout, type SubtitleBoxLayout, type VideoFrameLayout } from "./layout";
 
@@ -11,6 +12,8 @@ export interface LoadedImageAsset {
 export interface RenderFrameAssets {
   background: LoadedImageAsset | null;
   characters: Record<string, LoadedImageAsset | undefined>;
+  pushIn?: PushIn;
+  step?: number;
   reactions?: ReactionMarks;
   missingBackgroundLabel?: string;
 }
@@ -302,7 +305,16 @@ export function renderVideoFrame(
   // 2. Characters: draw listeners first, active speaker last (always on top)
   const ordered = [...layout.characters].sort((a, b) => Number(a.isSpeaking) - Number(b.isSpeaking));
   for (const slot of ordered) {
+    const motion = assets.pushIn;
+    const scale = motion?.ids.has(slot.characterId) ? pushInScale(assets.step ?? motion.steps, motion.steps) : 1;
+    if (scale !== 1) {
+      const { x, y, width, height } = slot.box;
+      ctx.save();
+      ctx.translate((x + width / 2) * (1 - scale), (y + height) * (1 - scale));
+      ctx.scale(scale, scale);
+    }
     drawCharacterSlot(ctx, slot, assets.characters[slot.characterId]);
+    if (scale !== 1) ctx.restore();
   }
 
   // Static reaction badges sit inside the upper corner of the slot, below the subtitle layer.
@@ -332,4 +344,34 @@ export function renderVideoFrame(
   if (layout.subtitle) {
     drawSubtitleBox(ctx, layout.subtitle);
   }
+}
+
+/** Play once on entry and replay when the local audio is played or scrubbed. */
+export function previewFrame(canvas: HTMLCanvasElement, layout: VideoFrameLayout, assets: RenderFrameAssets, audio: HTMLAudioElement | null) {
+  const motion = assets.pushIn;
+  if (!motion) return renderVideoFrame(canvas, layout, assets);
+  let frame = 0;
+  let previous = -1;
+  const start = performance.now();
+  const draw = (ms: number) => {
+    const step = Math.min(motion.steps, Math.floor(ms / STEP_MS));
+    if (step !== previous) renderVideoFrame(canvas, layout, { ...assets, step });
+    previous = step;
+    return step < motion.steps;
+  };
+  const tick = () => {
+    if (draw(performance.now() - start)) frame = requestAnimationFrame(tick);
+  };
+  const sync = () => {
+    cancelAnimationFrame(frame);
+    if (audio && draw(audio.currentTime * 1000) && !audio.paused) frame = requestAnimationFrame(sync);
+  };
+  const events = ["play", "seeked", "pause"];
+  events.forEach(e => audio?.addEventListener(e, sync));
+  if (audio && !audio.paused) sync();
+  else tick();
+  return () => {
+    cancelAnimationFrame(frame);
+    events.forEach(e => audio?.removeEventListener(e, sync));
+  };
 }

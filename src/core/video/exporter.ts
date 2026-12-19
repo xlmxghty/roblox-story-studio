@@ -1,3 +1,4 @@
+import { openingMotion, pushInsByLine, STEP_MS } from "./motion";
 import { reactionsByLine } from "./reactions";
 import type { Analysis } from "../analysis/types";
 import { join, type FileSystem } from "../fs";
@@ -152,7 +153,7 @@ export interface ExportProjectVideoOptions {
   signal?: AbortSignal;
   onProgress?: (progress: VideoExportProgress) => void;
   /** Optional custom frame renderer (used in unit tests where DOM canvas 2D is absent). */
-  renderSegmentPng?: (seg: VideoExportSegmentSpec) => Promise<Uint8Array>;
+  renderSegmentPng?: (seg: VideoExportSegmentSpec, step?: number) => Promise<Uint8Array>;
 }
 
 function makeExportJobId(): string {
@@ -214,12 +215,13 @@ export async function exportProjectVideo(opts: ExportProjectVideoOptions): Promi
   const framesDirAbs = join(dir, tempRootRel, "frames");
   await fs.mkdirp(framesDirAbs);
 
+  const motions = pushInsByLine(project, analysis);
   const reactions = reactionsByLine(project, analysis);
   const analysisCharById = new Map(analysis.characters.map((c) => [c.id, c]));
   const projectCharById = new Map(project.characters.map((c) => [c.id, c]));
 
   let reusableCanvas: HTMLCanvasElement | null = null;
-  const defaultRenderSegment = async (seg: VideoExportSegmentSpec): Promise<Uint8Array> => {
+  const defaultRenderSegment = async (seg: VideoExportSegmentSpec, step?: number): Promise<Uint8Array> => {
     if (!reusableCanvas) {
       reusableCanvas = document.createElement("canvas");
       reusableCanvas.width = timeline.width;
@@ -259,6 +261,8 @@ export async function exportProjectVideo(opts: ExportProjectVideoOptions): Promi
     renderVideoFrame(reusableCanvas, layout, {
       background: bgAssets[scene.locationId] ?? null,
       characters: mappedAssets,
+      pushIn: step === undefined ? undefined : openingMotion(motions.get(line.lineId), line),
+      step,
       reactions: reactions.get(line.lineId),
       missingBackgroundLabel,
     });
@@ -281,6 +285,20 @@ export async function exportProjectVideo(opts: ExportProjectVideoOptions): Promi
     for (let i = 0; i < segments.length; i++) {
       checkCancelled();
       const seg = segments[i]!;
+      const line = timeline.lines[seg.lineIndex]!;
+      const motion = seg.isSpeech && timeline.scenes[line.sceneIndex]?.lines[0]?.lineId === line.lineId
+        ? openingMotion(motions.get(line.lineId), line) : undefined;
+      if (motion) {
+        seg.motionSteps = motion.steps;
+        seg.motionStepMs = STEP_MS;
+        for (let step = 0; step < motion.steps; step++) {
+          checkCancelled();
+          const frame = await renderPng(seg, step);
+          if (!isValidPngBytes(frame)) throw new VideoExportError("io", "Invalid motion frame");
+          await fs.writeBytes(join(dir, tempRootRel, `${seg.frameRelPath}.${step}.png`), frame);
+          await yieldFrame();
+        }
+      }
       const pngBytes = await renderPng(seg);
       checkCancelled();
       if (!isValidPngBytes(pngBytes)) {

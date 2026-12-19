@@ -137,6 +137,9 @@ export interface VideoExportProgress {
 export interface VideoExportSegmentSpec {
   /** Path relative to `<projectDir>/cache/export_<jobId>/`, e.g. `frames/f_00000_speech.png`. */
   frameRelPath: string;
+  /** Optional opening frames, each held for motionStepMs before the normal still. */
+  motionSteps?: number;
+  motionStepMs?: number;
   /** Path relative to `<projectDir>`, e.g. `audio/lines/ln-1.wav`, or `null` for a silent pause beat. */
   audioFile: string | null;
   /** Exact duration of this segment in integer ms. */

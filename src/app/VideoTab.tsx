@@ -1,3 +1,4 @@
+import { openingMotion, pushInsByLine } from "../core/video/motion";
 import { reactionsByLine } from "../core/video/reactions";
 import { loadCharacterImage, loadHtmlImageFromBytes } from "./characterImage";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -12,7 +13,7 @@ import { join } from "../core/fs";
 import type { StoryBible } from "../core/generator/types";
 import { slugify } from "../core/repository";
 import type { ProjectData } from "../core/types";
-import { renderVideoFrame, type LoadedImageAsset } from "../core/video/compositor";
+import { previewFrame, type LoadedImageAsset } from "../core/video/compositor";
 import { exportProjectVideo } from "../core/video/exporter";
 import { computeFrameLayout, type LayoutCharacterInput } from "../core/video/layout";
 import { generateSrt } from "../core/video/srt";
@@ -306,6 +307,8 @@ export function VideoTab(props: {
   // Clamp selectedLineIndex safely whenever timeline shrinks or reloads.
   const clampedLineIdx =
     timeline.lines.length === 0 ? 0 : Math.max(0, Math.min(timeline.lines.length - 1, selectedLineIndex));
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const motions = useMemo(() => pushInsByLine(data, analysis), [data.scenePushIns, analysis]);
   const reactions = useMemo(() => reactionsByLine(data, analysis), [data, analysis]);
   const currentLine = timeline.lines[clampedLineIdx] ?? null;
   const currentScene = currentLine ? (timeline.scenes[currentLine.sceneIndex] ?? null) : null;
@@ -369,13 +372,15 @@ export function VideoTab(props: {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const bgAsset = currentScene ? (bgAssets[currentScene.locationId] ?? null) : null;
-    renderVideoFrame(canvas, frameLayout, {
+    return previewFrame(canvas, frameLayout, {
+      pushIn: currentLine && currentLine.lineId === currentScene?.lines[0]?.lineId
+        ? openingMotion(motions.get(currentLine.lineId), currentLine) : undefined,
       background: bgAsset,
       characters: frameCharAssets,
       reactions: currentLine ? reactions.get(currentLine.lineId) : undefined,
       missingBackgroundLabel: t("videoMissingBgCanvas"),
-    });
-  }, [frameLayout, frameCharAssets, currentScene, currentLine, reactions, bgAssets, t]);
+    }, audioRef.current);
+  }, [motions, lineAudioUrl, frameLayout, frameCharAssets, currentScene, currentLine, reactions, bgAssets, t]);
 
   const issueText = useCallback(
     (issue: ReadinessIssue): string => {
@@ -793,32 +798,53 @@ export function VideoTab(props: {
             <fieldset className="row wrap" disabled={exporting || savingReaction} style={{ marginBottom: 12 }}>
               <legend>{t("sceneReactions")}</legend>
               {frameLayout.characters.map(({ characterId, name }) => (
-                <label key={characterId}>
-                  {name}{" "}
-                  <select
-                    aria-label={t("sceneReactionFor", { name })}
-                    value={reactions.get(currentLine.lineId)?.get(characterId) ?? ""}
-                    onChange={async (event) => {
-                      const mark = event.target.value;
-                      if (mark !== "" && mark !== "!" && mark !== "?") return;
-                      setSavingReaction(true);
-                      setErrorMsg(null);
-                      try {
-                        props.onData(await repo.setSceneReaction(
-                          dir, currentScene.lines[0]!.lineId, characterId, mark || null,
-                        ));
-                      } catch (e) {
-                        setErrorMsg(err(e));
-                      } finally {
-                        setSavingReaction(false);
-                      }
-                    }}
-                  >
-                    <option value="">{t("sceneReactionDefault")}</option>
-                    <option value="!">{t("sceneReactionSurprise")}</option>
-                    <option value="?">{t("sceneReactionQuestion")}</option>
-                  </select>
-                </label>
+                <div key={characterId} className="row wrap">
+                  <label>
+                    {name}{" "}
+                    <select
+                      aria-label={t("sceneReactionFor", { name })}
+                      value={reactions.get(currentLine.lineId)?.get(characterId) ?? ""}
+                      onChange={async (event) => {
+                        const mark = event.target.value;
+                        if (mark !== "" && mark !== "!" && mark !== "?") return;
+                        setSavingReaction(true);
+                        setErrorMsg(null);
+                        try {
+                          props.onData(await repo.setSceneReaction(
+                            dir, currentScene.lines[0]!.lineId, characterId, mark || null,
+                          ));
+                        } catch (e) {
+                          setErrorMsg(err(e));
+                        } finally {
+                          setSavingReaction(false);
+                        }
+                      }}
+                    >
+                      <option value="">{t("sceneReactionDefault")}</option>
+                      <option value="!">{t("sceneReactionSurprise")}</option>
+                      <option value="?">{t("sceneReactionQuestion")}</option>
+                    </select>
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      aria-label={t("pushInFor", { name })}
+                      checked={motions.get(currentLine.lineId)?.has(characterId) ?? false}
+                      onChange={async (event) => {
+                        const enabled = event.target.checked;
+                        setSavingReaction(true);
+                        setErrorMsg(null);
+                        try {
+                          props.onData(await repo.setScenePushIn(dir, currentScene.lines[0]!.lineId, characterId, enabled));
+                        } catch (e) {
+                          setErrorMsg(err(e));
+                        } finally {
+                          setSavingReaction(false);
+                        }
+                      }}
+                    /> {t("pushIn")}
+                  </label>
+                </div>
               ))}
             </fieldset>
           )}
@@ -887,7 +913,7 @@ export function VideoTab(props: {
 
           {lineAudioUrl && (
             <div className="row" style={{ marginTop: 10 }}>
-              <audio controls src={lineAudioUrl} style={{ height: 32, width: "100%" }} />
+              <audio ref={audioRef} controls src={lineAudioUrl} style={{ height: 32, width: "100%" }} />
             </div>
           )}
 
