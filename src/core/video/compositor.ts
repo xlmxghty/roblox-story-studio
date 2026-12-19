@@ -1,4 +1,4 @@
-import { pushInScale, STEP_MS, type PushIn } from "./motion";
+import { motionScale, STEP_MS, type PushIn } from "./motion";
 import type { ReactionMarks } from "./reactions";
 import { computeCoverCrop, type CharacterSlotLayout, type SubtitleBoxLayout, type VideoFrameLayout } from "./layout";
 
@@ -306,7 +306,7 @@ export function renderVideoFrame(
   const ordered = [...layout.characters].sort((a, b) => Number(a.isSpeaking) - Number(b.isSpeaking));
   for (const slot of ordered) {
     const motion = assets.pushIn;
-    const scale = motion?.ids.has(slot.characterId) ? pushInScale(assets.step ?? motion.steps, motion.steps) : 1;
+    const scale = motion?.ids.has(slot.characterId) ? motionScale(motion, assets.step ?? motion.steps) : 1;
     if (scale !== 1) {
       const { x, y, width, height } = slot.box;
       ctx.save();

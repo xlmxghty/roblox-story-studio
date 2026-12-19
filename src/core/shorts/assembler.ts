@@ -1,3 +1,4 @@
+import { buildVideoTimeline } from "../video/timeline";
 import { estimateDurationSec } from "../analysis/text";
 import { newId, type Analysis } from "../analysis/types";
 import type { LineAudioStatus } from "../audio/cache";
@@ -512,17 +513,18 @@ export function buildTrailerVideoTimeline(opts: BuildTrailerTimelineOptions): Vi
     };
   }
 
-  // Also collect full scene character rosters from original scenes so visual staging keeps co-present characters!
-  const originalLocationChars = new Map<string, string[]>();
-  for (const l of analysis.lines) {
-    if (!l.included || !l.speakerId) continue;
-    const sp = charById.get(l.speakerId);
-    if (!sp || sp.kind === "narrator") continue;
-    const list = originalLocationChars.get(l.locationId) ?? [];
-    if (!list.includes(sp.id) && list.length < 3) {
-      list.push(sp.id);
-      originalLocationChars.set(l.locationId, list);
-    }
+  // A location can recur. Resolve by unique source line, never by location or clip order.
+  const source = buildVideoTimeline(opts);
+  const origins = new Map<string, { scene: TimelineSceneItem; line: TimelineLineItem }>();
+  const seen = new Set<string>();
+  const ambiguous = new Set<string>();
+  for (const line of analysis.lines) {
+    if (seen.has(line.id)) ambiguous.add(line.id);
+    seen.add(line.id);
+  }
+  for (const scene of source.scenes) {
+    if (!scene.locationId || scene.lines.some(l => ambiguous.has(l.lineId))) continue;
+    for (const line of scene.lines) origins.set(line.lineId, { scene, line });
   }
 
   const scenes: TimelineSceneItem[] = [];
@@ -571,7 +573,11 @@ export function buildTrailerVideoTimeline(opts: BuildTrailerTimelineOptions): Vi
         sceneCharIds.push(sp.id);
       }
     }
-    for (const coCharId of originalLocationChars.get(locId) ?? []) {
+    // Mixed or incomplete clips keep just their explicit speakers.
+    const first = origins.get(lines[0]!.id)?.scene;
+    const sourceScene = first && lines.length === clip.lineIds.length &&
+      lines.every(l => origins.get(l.id)?.scene === first) ? first : undefined;
+    for (const coCharId of sourceScene?.characterIds ?? []) {
       if (sceneCharIds.length >= 2) break;
       if (!seenSceneChars.has(coCharId)) {
         seenSceneChars.add(coCharId);
@@ -634,7 +640,14 @@ export function buildTrailerVideoTimeline(opts: BuildTrailerTimelineOptions): Vi
       const endMs = speechEndMs + pauseAfterMs;
       cursorMs = endMs;
 
+      const original = origins.get(line.id);
       const item: TimelineLineItem = {
+        sourceOpening: original && sourceScene ? {
+          offsetMs: original.line.startMs - sourceScene.startMs,
+          // Timeline display rounds tiny WAVs up to 100 ms. Never outlive the actual PCM.
+          durationMs: Math.min(sourceScene.lines[0]!.audioDurationMs,
+            Math.round((opts.audioManifest?.lines[sourceScene.lines[0]!.lineId]?.durationSec ?? 0) * 1000)),
+        } : null,
         lineIndex: globalLineIndex++,
         sceneIndex: ci,
         lineId: line.id,

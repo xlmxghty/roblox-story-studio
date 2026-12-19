@@ -8,6 +8,8 @@ export const STEP_MS = 40;
 export interface PushIn {
   ids: Set<string>;
   steps: number;
+  sourceSteps: number;
+  offsetSteps: number;
 }
 
 /** Resolve the source scene even if a trailer omits its opening line. */
@@ -24,8 +26,20 @@ export function pushInsByLine(project: ProjectData, analysis: Analysis | null) {
 // At most ten 40 ms PNGs. Reserve a final frame at normal size, even on short lines.
 export function openingMotion(ids: Set<string> | undefined, line: VideoTimeline["lines"][number] | null) {
   if (!ids?.size || !line) return undefined;
-  const steps = Math.min(10, Math.floor(line.audioDurationMs / STEP_MS) - 1);
-  return steps > 0 ? { ids, steps } : undefined;
+  const source = line.sourceOpening;
+  if (source === null) return undefined;
+  const duration = source?.durationMs ?? line.audioDurationMs;
+  const offset = source?.offsetMs ?? 0;
+  if (!Number.isFinite(duration) || !Number.isFinite(offset) || offset < 0) return undefined;
+  const sourceSteps = Math.min(10, Math.floor(duration / STEP_MS) - 1);
+  const offsetSteps = offset / STEP_MS;
+  const steps = Math.min(Math.ceil(sourceSteps - offsetSteps), Math.floor(line.audioDurationMs / STEP_MS) - 1);
+  return steps > 0 ? { ids, steps, sourceSteps, offsetSteps } : undefined;
+}
+
+/** Preview and export sample the same easing curve, even for a partial opening. */
+export function motionScale(motion: PushIn, step: number) {
+  return step >= motion.steps ? 1 : pushInScale(motion.offsetSteps + step, motion.sourceSteps);
 }
 
 export function pushInScale(step: number, steps: number) {

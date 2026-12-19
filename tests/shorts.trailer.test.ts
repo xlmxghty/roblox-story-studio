@@ -18,6 +18,7 @@ import {
 import { computePlanLineOverlap, generateShortsFactoryConcepts } from "../src/core/shorts/factory";
 import { evaluateSpoilerRisk } from "../src/core/shorts/spoilers";
 import { buildExportSegments, exportProjectVideo } from "../src/core/video/exporter";
+import { motionScale, openingMotion, pushInsByLine } from "../src/core/video/motion";
 import { generateSrt } from "../src/core/video/srt";
 import { buildVideoTimeline } from "../src/core/video/timeline";
 import { nodeFs, tempRoot } from "./helpers/nodeFs";
@@ -314,6 +315,77 @@ async function seedRichStoryProject() {
 
   return { p, repo, proj, analysis, audioManifest, bgManifest, bible };
 }
+
+describe("Shorts source scene regression", () => {
+  async function fixture() {
+    const { proj, p, analysis, audioManifest, bgManifest, bible } = await seedRichStoryProject();
+    const plan = assembleShortsTrailer({ analysis, audioManifest, backgroundManifest: bgManifest, bible });
+    const [a, b, c, d] = analysis.lines;
+    const lines = [a!, b!, { ...c!, locationId: "other" }, { ...d!, speakerId: analysis.characters[2]!.id }];
+    const project = { ...proj.data, scenePushIns: [{ firstLineId: a!.id, characterId: a!.speakerId! }] };
+    const build = (groups: number[][], source = lines) => buildTrailerVideoTimeline({
+      project, analysis: { ...analysis, lines: source }, audioManifest, backgroundManifest: bgManifest,
+      plan: { ...plan, clips: groups.map(g => ({
+        ...plan.clips[0]!, lineIds: g.map(i => lines[i]?.id ?? "missing"),
+      })) },
+    });
+    return { build, project, lines, p, proj, analysis: { ...analysis, lines }, audioManifest };
+  }
+
+  it("keeps co-present listeners local to each visit and falls back to explicit speakers", async () => {
+    const { build, lines } = await fixture();
+    const [a, b, , d] = lines;
+    expect(build([[0], [3]]).scenes.map(s => s.characterIds)).toEqual([
+      [a!.speakerId, b!.speakerId], [d!.speakerId],
+    ]);
+    expect(build([[], [99]]).scenes).toEqual([]);
+    expect(build([[0, 99]]).scenes[0]?.characterIds).toEqual([a!.speakerId]);
+    expect(build([[0, 3]]).scenes[0]?.characterIds).toEqual([a!.speakerId, d!.speakerId]);
+    const duplicate = build([[0]], [...lines, a!]);
+    expect(duplicate.scenes[0]?.characterIds).toEqual([a!.speakerId]);
+    expect(duplicate.lines[0]?.sourceOpening).toBeNull();
+  });
+
+  it("does not restart motion when the second line becomes its own clip", async () => {
+    const { build, project, p, proj, analysis, audioManifest } = await fixture();
+    const timeline = build([[0], [1]]);
+    const ids = pushInsByLine(project, analysis);
+    const motions = timeline.lines.map(l => openingMotion(ids.get(l.lineId), l));
+    expect(motions[0]?.steps).toBe(10);
+    expect(motions[1]).toBeUndefined();
+    expect(build([[1]]).lines[0]?.sourceOpening).toEqual(timeline.lines[1]?.sourceOpening);
+    const srt = generateSrt(timeline);
+    const original = buildExportSegments(timeline).segments;
+    await exportProjectVideo({
+      dir: proj.dir, project, analysis, timeline, outputPath: join(proj.dir, "renders", "split.mp4"),
+      quality: "standard", subtitlePosition: "above_speaker", fs: nodeFs,
+      transport: p.videoExport!, bgAssets: {}, charAssets: {}, charHasAlpha: {},
+      renderSegmentPng: async () => makePngHeader(1080, 1920, 77),
+    });
+    const segments = p.videoExportCalls[0]!.segments;
+    expect(segments.map(s => s.motionSteps)).toEqual([10, undefined, undefined]);
+    expect(segments.map(({ motionSteps, motionStepMs, ...rest }) => rest)).toEqual(original);
+    expect(generateSrt(timeline)).toEqual(srt);
+    const first = timeline.lines[0]!;
+    audioManifest.lines[first.lineId]!.durationSec = 0.035;
+    expect(openingMotion(ids.get(first.lineId), build([[0]]).lines[0]!)).toBeUndefined();
+  });
+
+  it("samples the source curve before, inside and after the 400 ms window", async () => {
+    const { build } = await fixture();
+    const line = build([[0]]).lines[0]!;
+    const at = (offsetMs: number) => openingMotion(new Set(["a"]), {
+      ...line, sourceOpening: { offsetMs, durationMs: 1500 },
+    });
+    expect(at(-2000)).toBeUndefined();
+    expect(motionScale(at(0)!, 0)).toBe(0.88);
+    expect(at(160)?.steps).toBe(6);
+    expect(motionScale(at(160)!, 0)).toBe(motionScale(at(0)!, 4));
+    expect(motionScale(at(160)!, 6)).toBe(1);
+    expect(at(400)).toBeUndefined();
+    expect(at(1600)).toBeUndefined();
+  });
+});
 
 describe("V4.1 & V4.5 — Shorts Trailer Maker (45s) & Shorts Factory", () => {
   it("scores 9 narrative dimensions in context, penalizes mundane greetings, and distinguishes open mystery questions from declarative spoilers", async () => {

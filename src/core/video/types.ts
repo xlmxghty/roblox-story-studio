@@ -26,6 +26,8 @@ export const DEFAULT_VIDEO_TIMING: VideoTimingSettings = {
 export type VideoAudioSource = "wav" | "stale_wav" | "missing";
 
 export interface TimelineLineItem {
+  /** Shorts only. Null when a clip has no unambiguous source scene. */
+  sourceOpening?: { offsetMs: number; durationMs: number } | null;
   /** 0-based index across all included lines in the video. */
   lineIndex: number;
   /** 0-based scene index matching TimelineSceneItem.sceneIndex. */
