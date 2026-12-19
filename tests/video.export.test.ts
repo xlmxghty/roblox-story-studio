@@ -1,3 +1,4 @@
+import { reactionsByLine } from "../src/core/video/reactions";
 import { unlink } from "node:fs/promises";
 import { loadCharacterImage } from "../src/app/characterImage";
 import { deflateSync } from "node:zlib";
@@ -384,6 +385,28 @@ describe("Video MP4 export engine (Stage V3)", () => {
     const idx = (Math.floor(height / 2) * width + Math.floor(width / 2)) * 3;
     return [raw[idx]!, raw[idx + 1]!, raw[idx + 2]!];
   }
+
+  it("keeps reactions local to a source scene, including clips and repeated locations", async () => {
+    const { proj, repo, analysis, audioManifest, bgManifest, l1, l2 } = await seedReadyProject();
+    const listener = { ...l1, id: "reply", speakerId: l2.speakerId };
+    const back = { ...l1, id: "return" };
+    analysis.lines = [l1, listener, l2, back];
+    const build = (project: typeof proj.data) =>
+      buildVideoTimeline({ project, analysis, audioManifest, backgroundManifest: bgManifest });
+    const before = build(proj.data);
+    expect(reactionsByLine(proj.data, analysis).size).toBe(0);
+    await repo.setSceneReaction(proj.dir, l1.id, l1.speakerId!, "!");
+    const { data } = await repo.load(proj.dir);
+    const marks = reactionsByLine(data, analysis);
+    expect(marks.get(l1.id)?.get(l1.speakerId!)).toBe("!");
+    expect(marks.get(listener.id)?.get(l1.speakerId!)).toBe("!");
+    expect(marks.has(l2.id)).toBe(false);
+    expect(marks.has(back.id)).toBe(false);
+    expect(build(data)).toEqual(before);
+    expect(generateSrt(build(data))).toEqual(generateSrt(before));
+    await repo.setSceneReaction(proj.dir, l1.id, l1.speakerId!, null);
+    expect((await repo.load(proj.dir)).data).not.toHaveProperty("sceneReactions");
+  });
 
   it("round-trips a PNG by stable id across two scenes without changing timing or SRT", async () => {
     const { repo, proj, analysis, audioManifest, bgManifest } = await seedReadyProject();

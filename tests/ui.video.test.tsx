@@ -173,12 +173,30 @@ describe("UI: Video tab (Stage V1 + V2)", () => {
       expect(within(videoTab).getByText(/Сцен: 2 · Реплик: 3/)).toBeTruthy();
       expect(within(videoTab).getByText(/22\.1 kHz \+ 24\.0 kHz/)).toBeTruthy();
 
+      // Manual reactions persist on the source scene without editing speech or other characters.
+      const reaction = () => screen.getByLabelText("Реакция — Арина") as HTMLSelectElement;
+      expect(reaction().value).toBe("");
+      await user.selectOptions(reaction(), "!");
+      await waitFor(() => expect(reaction().value).toBe("!"));
+      expect((screen.getByLabelText("Реакция — Артём") as HTMLSelectElement).value).toBe("");
+      const repo = new ProjectRepository(nodeFs, p.projectsRoot);
+      expect((await repo.load(proj.dir)).data.sceneReactions).toEqual([
+        { firstLineId: l1.id, characterId: l1.speakerId, mark: "!" },
+      ]);
+
       // 2. Navigate between lines and scenes
       expect(within(videoTab).getByTestId("video-line-counter").textContent).toContain("1 / 3");
       await user.click(within(videoTab).getByRole("button", { name: /Следующая/i }));
       expect(within(videoTab).getByTestId("video-line-counter").textContent).toContain("2 / 3");
 
+      expect(reaction().value).toBe("!");
       await user.selectOptions(within(videoTab).getByLabelText("Сцена"), "1");
+      expect(reaction().value).toBe("");
+      await user.selectOptions(reaction(), "?");
+      await waitFor(() => expect(reaction().value).toBe("?"));
+      await user.selectOptions(reaction(), "");
+      await waitFor(() => expect(reaction().value).toBe(""));
+      expect((await repo.load(proj.dir)).data.sceneReactions).toHaveLength(1);
       expect(within(videoTab).getByTestId("video-line-counter").textContent).toContain("3 / 3");
       expect(within(videoTab).getByText("Плавный переход (fade)")).toBeTruthy();
 

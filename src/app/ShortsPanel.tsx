@@ -1,3 +1,4 @@
+import { reactionsByLine } from "../core/video/reactions";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Analysis } from "../core/analysis/types";
 import type { LineAudioStatus } from "../core/audio/cache";
@@ -326,6 +327,7 @@ export function ShortsPanel(props: {
     !trailerTimeline || trailerTimeline.lines.length === 0
       ? 0
       : Math.max(0, Math.min(trailerTimeline.lines.length - 1, selectedLineIdx));
+  const reactions = useMemo(() => reactionsByLine(data, analysis), [data, analysis]);
   const currentLine = trailerTimeline?.lines[clampedIdx] ?? null;
   const currentScene =
     trailerTimeline && currentLine ? (trailerTimeline.scenes[currentLine.sceneIndex] ?? null) : null;
@@ -385,9 +387,10 @@ export function ShortsPanel(props: {
     renderVideoFrame(canvas, frameLayout, {
       background: bgAsset,
       characters: frameCharAssets,
+      reactions: currentLine ? reactions.get(currentLine.lineId) : undefined,
       missingBackgroundLabel: t("videoMissingBgCanvas"),
     });
-  }, [mode, frameLayout, frameCharAssets, currentScene, bgAssets, t]);
+  }, [mode, frameLayout, frameCharAssets, currentScene, currentLine, reactions, bgAssets, t]);
 
   function formatSpoilerReasons(cats: SpoilerCategory[]): string {
     return cats.map((c) => t(SPOILER_CAT_KEY[c])).join(", ");

@@ -40,7 +40,15 @@ export interface ScriptMeta {
   updatedAt: string;
 }
 
+/** Visual only. Scenes are derived, so anchor to their first included line, never their index. */
+export interface SceneReaction {
+  firstLineId: string;
+  characterId: string; // AnalysisCharacter.id, including listeners
+  mark: "!" | "?";
+}
+
 export interface ProjectData {
+  sceneReactions?: SceneReaction[];
   schemaVersion: number;
   id: string;
   name: string;

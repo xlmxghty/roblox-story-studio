@@ -485,6 +485,7 @@ export function ProjectScreen(props: {
           key={analysisRev}
           dir={dir}
           data={data}
+          onData={setData}
           initialMode={props.initialVideoMode}
           onNavigateTab={setTab}
         />

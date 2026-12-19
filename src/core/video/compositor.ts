@@ -1,3 +1,4 @@
+import type { ReactionMarks } from "./reactions";
 import { computeCoverCrop, type CharacterSlotLayout, type SubtitleBoxLayout, type VideoFrameLayout } from "./layout";
 
 export interface LoadedImageAsset {
@@ -10,6 +11,7 @@ export interface LoadedImageAsset {
 export interface RenderFrameAssets {
   background: LoadedImageAsset | null;
   characters: Record<string, LoadedImageAsset | undefined>;
+  reactions?: ReactionMarks;
   missingBackgroundLabel?: string;
 }
 
@@ -301,6 +303,29 @@ export function renderVideoFrame(
   const ordered = [...layout.characters].sort((a, b) => Number(a.isSpeaking) - Number(b.isSpeaking));
   for (const slot of ordered) {
     drawCharacterSlot(ctx, slot, assets.characters[slot.characterId]);
+  }
+
+  // Static reaction badges sit inside the upper corner of the slot, below the subtitle layer.
+  for (const { characterId, box } of ordered) {
+    const mark = assets.reactions?.get(characterId);
+    if (!mark) continue;
+    const radius = Math.min(48, Math.round(box.width * 0.16), Math.round(box.height * 0.12));
+    const x = box.x + box.width - radius;
+    const y = box.y + radius;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.fillStyle = mark === "!" ? "#ffcf40" : "#77e6ff";
+    ctx.fill();
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = "#18152b";
+    ctx.stroke();
+    ctx.fillStyle = "#18152b";
+    ctx.font = `900 ${Math.round(radius * 1.55)}px ${FONT_STACK}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(mark, x, y + 2);
+    ctx.restore();
   }
 
   // 3. Subtitles

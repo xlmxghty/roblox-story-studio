@@ -1,3 +1,4 @@
+import { reactionsByLine } from "../core/video/reactions";
 import { loadCharacterImage, loadHtmlImageFromBytes } from "./characterImage";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Analysis } from "../core/analysis/types";
@@ -83,6 +84,7 @@ function useLinePreviewAudio(dir: string, relPath: string | null): string | null
 export function VideoTab(props: {
   dir: string;
   data: ProjectData;
+  onData: (data: ProjectData) => void;
   initialMode?: "full" | "trailer" | "factory";
   onNavigateTab?: (tab: ReadinessTargetTab) => void;
 }) {
@@ -117,6 +119,7 @@ export function VideoTab(props: {
   const [customOutputPath, setCustomOutputPath] = useState<string | null>(null);
   const [quality, setQuality] = useState<VideoExportQuality>("standard");
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
+  const [savingReaction, setSavingReaction] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<VideoExportProgress | null>(null);
   const [exportResult, setExportResult] = useState<VideoExportResult | null>(null);
@@ -303,6 +306,7 @@ export function VideoTab(props: {
   // Clamp selectedLineIndex safely whenever timeline shrinks or reloads.
   const clampedLineIdx =
     timeline.lines.length === 0 ? 0 : Math.max(0, Math.min(timeline.lines.length - 1, selectedLineIndex));
+  const reactions = useMemo(() => reactionsByLine(data, analysis), [data, analysis]);
   const currentLine = timeline.lines[clampedLineIdx] ?? null;
   const currentScene = currentLine ? (timeline.scenes[currentLine.sceneIndex] ?? null) : null;
 
@@ -368,9 +372,10 @@ export function VideoTab(props: {
     renderVideoFrame(canvas, frameLayout, {
       background: bgAsset,
       characters: frameCharAssets,
+      reactions: currentLine ? reactions.get(currentLine.lineId) : undefined,
       missingBackgroundLabel: t("videoMissingBgCanvas"),
     });
-  }, [frameLayout, frameCharAssets, currentScene, bgAssets, t]);
+  }, [frameLayout, frameCharAssets, currentScene, currentLine, reactions, bgAssets, t]);
 
   const issueText = useCallback(
     (issue: ReadinessIssue): string => {
@@ -698,7 +703,7 @@ export function VideoTab(props: {
             {!exporting ? (
               <button
                 className="btn primary"
-                disabled={!timeline.readyForExport || !ffmpegStatus?.available || !platform.videoExport}
+                disabled={savingReaction || !timeline.readyForExport || !ffmpegStatus?.available || !platform.videoExport}
                 onClick={() => void onExportMp4()}
               >
                 {t("videoExportBtn")}
@@ -783,6 +788,40 @@ export function VideoTab(props: {
               ]}
             />
           </div>
+
+          {frameLayout.characters.length > 0 && (
+            <fieldset className="row wrap" disabled={exporting || savingReaction} style={{ marginBottom: 12 }}>
+              <legend>{t("sceneReactions")}</legend>
+              {frameLayout.characters.map(({ characterId, name }) => (
+                <label key={characterId}>
+                  {name}{" "}
+                  <select
+                    aria-label={t("sceneReactionFor", { name })}
+                    value={reactions.get(currentLine.lineId)?.get(characterId) ?? ""}
+                    onChange={async (event) => {
+                      const mark = event.target.value;
+                      if (mark !== "" && mark !== "!" && mark !== "?") return;
+                      setSavingReaction(true);
+                      setErrorMsg(null);
+                      try {
+                        props.onData(await repo.setSceneReaction(
+                          dir, currentScene.lines[0]!.lineId, characterId, mark || null,
+                        ));
+                      } catch (e) {
+                        setErrorMsg(err(e));
+                      } finally {
+                        setSavingReaction(false);
+                      }
+                    }}
+                  >
+                    <option value="">{t("sceneReactionDefault")}</option>
+                    <option value="!">{t("sceneReactionSurprise")}</option>
+                    <option value="?">{t("sceneReactionQuestion")}</option>
+                  </select>
+                </label>
+              ))}
+            </fieldset>
+          )}
 
           <div className={`video-stage ${data.format === "9:16" ? "vertical" : "horizontal"}`}>
             <canvas

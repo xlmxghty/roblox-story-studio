@@ -20,6 +20,7 @@ import {
   type PickedFile,
   type ProjectData,
   type ProjectSummary,
+  type SceneReaction,
   type ScriptSource,
   type VideoFormat,
 } from "./types";
@@ -713,6 +714,19 @@ export class ProjectRepository {
           d.script.originalFile = target;
         }
       }
+    });
+  }
+
+  setSceneReaction(
+    dir: string, firstLineId: string, characterId: string, mark: SceneReaction["mark"] | null,
+  ): Promise<ProjectData> {
+    return this.update(dir, (d) => {
+      const next = (d.sceneReactions ?? []).filter(
+        (r) => r.firstLineId !== firstLineId || r.characterId !== characterId,
+      );
+      if (mark) next.push({ firstLineId, characterId, mark });
+      if (next.length) d.sceneReactions = next;
+      else delete d.sceneReactions;
     });
   }
 

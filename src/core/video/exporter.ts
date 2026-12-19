@@ -1,3 +1,4 @@
+import { reactionsByLine } from "./reactions";
 import type { Analysis } from "../analysis/types";
 import { join, type FileSystem } from "../fs";
 import type { ProjectData } from "../types";
@@ -213,6 +214,7 @@ export async function exportProjectVideo(opts: ExportProjectVideoOptions): Promi
   const framesDirAbs = join(dir, tempRootRel, "frames");
   await fs.mkdirp(framesDirAbs);
 
+  const reactions = reactionsByLine(project, analysis);
   const analysisCharById = new Map(analysis.characters.map((c) => [c.id, c]));
   const projectCharById = new Map(project.characters.map((c) => [c.id, c]));
 
@@ -257,6 +259,7 @@ export async function exportProjectVideo(opts: ExportProjectVideoOptions): Promi
     renderVideoFrame(reusableCanvas, layout, {
       background: bgAssets[scene.locationId] ?? null,
       characters: mappedAssets,
+      reactions: reactions.get(line.lineId),
       missingBackgroundLabel,
     });
     const ctx = reusableCanvas.getContext("2d");
