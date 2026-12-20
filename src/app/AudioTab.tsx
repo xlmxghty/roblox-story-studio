@@ -159,6 +159,7 @@ export function AudioTab(props: {
   voiceChapterRequest?: number | null;
   onVoiceChapterHandled?: () => void;
   onOpenSettings?: () => void;
+  onBusyChange?: (busy: boolean) => void;
 }) {
   const { repo, platform, t, err } = useApp();
   const { dir } = props;
@@ -188,6 +189,13 @@ export function AudioTab(props: {
   const pausedRef = useRef(false);
   const stoppedRef = useRef(false);
   const previewUrlsRef = useRef<Record<string, string>>({});
+  const onBusyChangeRef = useRef(props.onBusyChange);
+  onBusyChangeRef.current = props.onBusyChange;
+
+  const setBatchBusyState = useCallback((busy: boolean) => {
+    setBatchBusy(busy);
+    onBusyChangeRef.current?.(busy);
+  }, []);
 
   const handlePiperStateChange = useCallback((st: PiperInstallStatus, ids: string[]) => {
     setPiperInstalled(st.installed);
@@ -255,6 +263,7 @@ export function AudioTab(props: {
       abortRef.current?.abort();
       lineAbortRef.current?.abort();
       previewAbortRef.current?.abort();
+      onBusyChangeRef.current?.(false);
       for (const url of Object.values(previewUrlsRef.current)) {
         URL.revokeObjectURL(url);
       }
@@ -405,7 +414,7 @@ export function AudioTab(props: {
     abortRef.current = ctrl;
     pausedRef.current = false;
     stoppedRef.current = false;
-    setBatchBusy(true);
+    setBatchBusyState(true);
     const startManifest: AudioManifest = { ...manifest, model: DEFAULT_TTS_MODEL };
     let lastRefreshedManifest: AudioManifest = startManifest;
     setProgress({
@@ -459,7 +468,7 @@ export function AudioTab(props: {
       }
       // Commit terminal queue state and release `batchBusy` in the same React render batch.
       abortRef.current = null;
-      setBatchBusy(false);
+      setBatchBusyState(false);
       setProgress(null);
       setManifest(res.manifest);
       setQueueState(res.state);
@@ -483,7 +492,7 @@ export function AudioTab(props: {
       }
       if (!mountedRef.current || abortRef.current !== ctrl) return;
       abortRef.current = null;
-      setBatchBusy(false);
+      setBatchBusyState(false);
       setProgress(null);
       if (!(e instanceof TtsCancelled)) {
         setErrorMsg(e instanceof TtsBusyError ? t("geminiProjectsCheckBusyNotice") : err(e));
@@ -492,8 +501,10 @@ export function AudioTab(props: {
       if (abortRef.current === ctrl) {
         abortRef.current = null;
         if (mountedRef.current) {
-          setBatchBusy(false);
+          setBatchBusyState(false);
           setProgress(null);
+        } else {
+          onBusyChangeRef.current?.(false);
         }
       }
     }
