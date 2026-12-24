@@ -118,3 +118,6 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .yt-draft textarea { font-family: inherit; }
 .yt-option { border-left: 3px solid var(--accent); padding: 0 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .yt-draft p[role=status] { position: sticky; top: 0; background: var(--panel); padding: 8px; }
+.project-check { margin-bottom: 8px; }
+.project-check .panel { margin-top: 6px; }
+.project-check .panel > button { margin: 6px 6px 0 0; white-space: normal; overflow-wrap: anywhere; text-align: left; }

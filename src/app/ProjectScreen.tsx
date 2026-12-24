@@ -1,3 +1,4 @@
+import { ProjectCheck } from "./ProjectCheck";
 import { YouTubeTab } from "./YouTubeTab";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnalysisCancelled, DEFAULT_GEMINI_MODEL } from "../core/analysis/gemini";
@@ -410,6 +411,9 @@ export function ProjectScreen(props: {
       )}
       {message && <p className="error" role="alert">{message}</p>}
 
+      {save === "saved" && !resuming && (
+        <ProjectCheck key={tab} dir={dir} data={data} hasText={!!text.trim()} navigate={setTab} running={audioBusy} />
+      )}
       {audioBusy && tab !== "audio" && (
         <div className="notice row between wrap" data-testid="live-tts">
           <span role="status">{t("tabAudio")} · {audioProgress?.total ? t("audioProgress", audioProgress) : "…"}</span>

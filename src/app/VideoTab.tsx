@@ -1,3 +1,4 @@
+import { defaultMoviePath } from "../core/projectCheck";
 import { openingMotion, pushInsByLine } from "../core/video/motion";
 import { reactionsByLine } from "../core/video/reactions";
 import { loadCharacterImage, loadHtmlImageFromBytes } from "./characterImage";
@@ -114,7 +115,7 @@ export function VideoTab(props: {
 
   // Stage V3 MP4 export state
   const defaultExportPath = useMemo(
-    () => join(dir, "renders", `${slugify(data.name)}_${data.format.replace(":", "x")}.mp4`),
+    () => defaultMoviePath(dir, data),
     [dir, data.name, data.format],
   );
   const [customOutputPath, setCustomOutputPath] = useState<string | null>(null);
