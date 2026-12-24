@@ -133,6 +133,8 @@ export interface StoryBibleState {
 }
 
 export interface RawGeneratedLine {
+  /** 1-based planned scene index (`ScenePlanItem.index`) when returned by Gemini. */
+  sceneIndex?: number;
   kind: LineKind;
   speaker: string | null;
   text: string;

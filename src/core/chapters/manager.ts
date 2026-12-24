@@ -18,6 +18,8 @@ import {
   inspectLinesForManualEdits,
   lineFingerprint,
   renderScriptFromAnalysis,
+  resolveRawLineSceneIndices,
+  type ValidateSceneIndexOptions,
 } from "../generator/serialize";
 import type {
   BibleCharacter,
@@ -230,6 +232,7 @@ export const CHAPTER_SCRIPT_SCHEMA = {
       items: {
         type: "object",
         properties: {
+          sceneIndex: { type: "integer" },
           kind: { type: "string", enum: ["dialogue", "narration"] },
           speaker: { type: ["string", "null"] },
           text: { type: "string" },
@@ -239,7 +242,7 @@ export const CHAPTER_SCRIPT_SCHEMA = {
           location: { type: "string" },
           transition: { type: "string", enum: ["cut", "fade"] },
         },
-        required: ["kind", "speaker", "text", "emotion", "intonation", "action", "location", "transition"],
+        required: ["sceneIndex", "kind", "speaker", "text", "emotion", "intonation", "action", "location", "transition"],
       },
     },
     memoryUpdate: {
@@ -338,7 +341,7 @@ async function callWithRetry<T>(
     temperature: number;
     signal?: AbortSignal;
   },
-  validate: (raw: string) => T,
+  validate: (raw: string, attempt: number, maxAttempts: number) => T,
 ): Promise<T> {
   let lastInvalid: InvalidAiResponse | null = null;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -356,7 +359,7 @@ async function callWithRetry<T>(
     });
     if (opts.signal?.aborted) throw new AnalysisCancelled();
     try {
-      return validate(raw);
+      return validate(raw, attempt, MAX_ATTEMPTS);
     } catch (e) {
       if (e instanceof InvalidAiResponse) lastInvalid = e;
       else throw e;
@@ -833,7 +836,7 @@ function chapterSystemPrompt(
     "You are writing one full chapter of a feature-length Roblox story movie for YouTube.",
     `Write all dialogue, intonation hints, physical actions, and memoryUpdate fields in ${langName}.`,
     "Strict continuity & anti-padding rules:",
-    "1. Use ONLY exact character names and exact location names from the Story Bible.",
+    "1. Use ONLY exact character names and exact location names from the Story Bible, and set sceneIndex on every line to the integer Scene index from 'Scenes in this chapter' in non-decreasing order.",
     includeNarrator
       ? "2. Narration lines are allowed only sparingly for time/place transitions (kind='narration', speaker=null)."
       : "2. DO NOT generate narration or a Narrator. Every line MUST have kind='dialogue'.",
@@ -984,7 +987,10 @@ function buildChapterPrompt(opts: {
   return parts.join("\n\n");
 }
 
-export function validateChapterScriptResponse(raw: string): {
+export function validateChapterScriptResponse(
+  raw: string,
+  opts?: ValidateSceneIndexOptions,
+): {
   lines: RawGeneratedLine[];
   memoryUpdate: ChapterMemoryDelta;
 } {
@@ -1000,11 +1006,13 @@ export function validateChapterScriptResponse(raw: string): {
   }
 
   const problems: string[] = [];
+  const rawSceneIndices: unknown[] = [];
   const lines: RawGeneratedLine[] = [];
   parsed.lines.forEach((r, i) => {
     if (!isObj(r)) return void problems.push(`lines[${i}] must be an object`);
     if (!isStr(r.text) || !r.text.trim()) return void problems.push(`lines[${i}].text is missing`);
     if (r.kind !== "dialogue" && r.kind !== "narration") return void problems.push(`lines[${i}].kind is invalid`);
+    rawSceneIndices.push(r.sceneIndex);
     lines.push({
       kind: r.kind,
       speaker: isStr(r.speaker) && r.speaker.trim() ? r.speaker.trim() : null,
@@ -1017,6 +1025,14 @@ export function validateChapterScriptResponse(raw: string): {
     });
   });
   if (problems.length > 0) throw new InvalidAiResponse(problems);
+
+  const idxCheck = resolveRawLineSceneIndices(rawSceneIndices, opts);
+  if (idxCheck.problems.length > 0) throw new InvalidAiResponse(idxCheck.problems);
+  idxCheck.sceneIndices.forEach((sceneIdx, idx) => {
+    if (sceneIdx !== undefined) {
+      lines[idx]!.sceneIndex = sceneIdx;
+    }
+  });
 
   const mu = isObj(parsed.memoryUpdate) ? parsed.memoryUpdate : {};
   const strArr = (v: unknown): string[] =>
@@ -1350,6 +1366,9 @@ export async function runChapterProduction(
       adjustmentNote: pacing.adjustmentNote,
     });
 
+    const chapterScenes = bible.scenes.filter((s) => chapter.sceneIndices.includes(s.index));
+    const chapterSceneIndices = chapterScenes.map((s) => s.index);
+
     try {
       const generated = await callWithRetry(
         {
@@ -1361,18 +1380,24 @@ export async function runChapterProduction(
           temperature: CHAPTER_TEMPERATURE,
           signal: opts.signal,
         },
-        validateChapterScriptResponse,
+        (raw, attempt, maxAttempts) =>
+          validateChapterScriptResponse(raw, {
+            expectedSceneIndices: chapterSceneIndices,
+            strictSceneIndex: attempt < maxAttempts,
+          }),
       );
 
       const dedupedRaw = filterRepeatedDialogueLines(generated.lines, priorTextsNormalized);
       const tempBuilder = currentAnalysis
         ? createBuilderFromAnalysis(currentAnalysis, bible)
         : createBuilderFromBible(bible);
-      const firstChapterScene = bible.scenes.find((s) => chapter.sceneIndices.includes(s.index));
+      const firstChapterScene = chapterScenes[0];
       const fallbackLoc = firstChapterScene?.location ?? bible.locations[0]?.name ?? "";
       const newChapterLines = appendGeneratedLines(tempBuilder, dedupedRaw, {
         bible,
         fallbackLocationName: fallbackLoc,
+        startNewScene: tempBuilder.lines.length > 0,
+        batchScenes: chapterScenes,
       });
 
       chapterLinesMap.set(chapter.index, newChapterLines);
@@ -1587,6 +1612,9 @@ export async function regenerateSingleChapter(
     userInstruction: opts.userInstruction,
   });
 
+  const chapterScenes = bible.scenes.filter((s) => targetChapter.sceneIndices.includes(s.index));
+  const chapterSceneIndices = chapterScenes.map((s) => s.index);
+
   const generated = await callWithRetry(
     {
       transport: opts.transport,
@@ -1597,15 +1625,26 @@ export async function regenerateSingleChapter(
       temperature: CHAPTER_TEMPERATURE,
       signal: opts.signal,
     },
-    validateChapterScriptResponse,
+    (raw, attempt, maxAttempts) =>
+      validateChapterScriptResponse(raw, {
+        expectedSceneIndices: chapterSceneIndices,
+        strictSceneIndex: attempt < maxAttempts,
+      }),
   );
 
   const dedupedRaw = filterRepeatedDialogueLines(generated.lines, otherTextsNormalized);
-  const tempBuilder = createBuilderFromAnalysis(analysis, bible);
-  const firstScene = bible.scenes.find((s) => targetChapter.sceneIndices.includes(s.index));
+  const priorChapterLines: AnalysisLine[] = [];
+  for (let idx = 0; idx < targetIdx; idx++) {
+    const chLines = chapterLinesMap.get(chapterManifest.chapters[idx]!.index) ?? [];
+    for (const l of chLines) priorChapterLines.push(l);
+  }
+  const tempBuilder = createBuilderFromAnalysis({ ...analysis, lines: priorChapterLines }, bible);
+  const firstScene = chapterScenes[0];
   const newLines = appendGeneratedLines(tempBuilder, dedupedRaw, {
     bible,
     fallbackLocationName: firstScene?.location ?? bible.locations[0]?.name ?? "",
+    startNewScene: priorChapterLines.length > 0,
+    batchScenes: chapterScenes,
   });
 
   let finalChapterLines = newLines;

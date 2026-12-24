@@ -52,8 +52,38 @@ export const STORY_PLAN_SCHEMA = {
   required: ["title", "synopsis", "characters", "locations", "scenes"],
 } as const;
 
-/** JSON schema for Phase 2: dialogue batch + rolling summary update. */
+/** JSON schema for Phase 2: planned-scene dialogue batch + rolling summary update. */
 export const SCENE_BATCH_SCHEMA = {
+  type: "object",
+  properties: {
+    lines: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          sceneIndex: { type: "integer" },
+          kind: { type: "string", enum: ["dialogue", "narration"] },
+          speaker: { type: ["string", "null"] },
+          text: { type: "string" },
+          emotion: { type: "string", enum: [...EMOTIONS] },
+          intonation: { type: "string" },
+          action: { type: "string" },
+          location: { type: "string" },
+          transition: { type: "string", enum: ["cut", "fade"] },
+        },
+        required: ["sceneIndex", "kind", "speaker", "text", "emotion", "intonation", "action", "location", "transition"],
+      },
+    },
+    stateUpdate: {
+      type: "array",
+      items: { type: "string" },
+    },
+  },
+  required: ["lines", "stateUpdate"],
+} as const;
+
+/** JSON schema for ad-hoc line rewrites / unplanned continuations where planned scene indices do not apply. */
+export const REWRITE_BATCH_SCHEMA = {
   type: "object",
   properties: {
     lines: {

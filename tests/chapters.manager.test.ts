@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { GeminiError, type GeminiRequest, type GeminiTransport } from "../src/core/analysis/gemini";
+import { analyzeLocal } from "../src/core/analysis/local";
+import { buildScenes } from "../src/core/analysis/scenes";
 import { createDefaultAudioManifest } from "../src/core/audio/engine";
 import { buildFailedLinesRetryQueue, buildQueueLineIds, runAudioQueue } from "../src/core/audio/queue";
 import { encodePcmToWav } from "../src/core/audio/wav";
@@ -499,5 +501,68 @@ describe("V4.2, V4.3 & V4.4 — 20m/40m Long Story Engine, Story Bible & Chapter
     expect(await repo.loadShortsManifest(legacy.dir)).toBeNull();
     const reopened = await repo.load(legacy.dir);
     expect(reopened.data).toEqual(legacy.data);
+  });
+
+  it("resolves intra-chapter sceneIndex boundaries (same-location & missing-location fallback) and round-trips story.txt", async () => {
+    const plan = await generateLongStoryPlan({
+      params: {
+        idea: "Подземный экспресс",
+        genre: "mystery",
+        language: "ru",
+        format: "16:9",
+        targetDurationSec: 1200,
+        characterCount: 3,
+      },
+      mode: "long_20m",
+      transport: { async generate() { return buildMockLongPlanJson(4); } },
+    });
+    // Force Chapter 2 (scenes 3 and 4, which are both in "Зал реактора" in buildMockLongPlanJson) to test same-location split,
+    // while Chapter 1 has scene 1 ("Старое депо") and scene 2 ("Зал реактора") to test missing-location fallback.
+    const initManifest = createInitialChapterManifest(plan, () => "2026-12-14T10:00:00Z");
+
+    let calls = 0;
+    const res = await runChapterProduction({
+      bible: plan,
+      chapterManifest: initManifest,
+      now: () => "2026-12-14T10:05:00Z",
+      transport: {
+        async generate() {
+          calls++;
+          if (calls === 1) {
+            // Chapter 1 (scenes 1="Старое депо", 2="Зал реактора") with empty location on scene 2
+            return JSON.stringify({
+              lines: [
+                { sceneIndex: 1, kind: "dialogue", speaker: "Арина", text: "Глава 1 сцена 1 в депо.", emotion: "excited", intonation: "", action: "", location: "", transition: "cut" },
+                { sceneIndex: 2, kind: "dialogue", speaker: "Денис", text: "Глава 1 сцена 2 в реакторе без location.", emotion: "scared", intonation: "", action: "", location: "", transition: "fade" },
+              ],
+              memoryUpdate: { chapterSummary: "Гл 1", newEvents: [], newlyResolvedThreads: [], newOpenThreads: [], knowledgeUpdates: [], relationshipUpdates: [], itemUpdates: [], nextGoals: [] },
+            });
+          }
+          if (calls === 2) {
+            // Chapter 2 (scenes 3="Зал реактора", 4="Зал реактора") — same location both against Ch1 tail and intra-chapter!
+            return JSON.stringify({
+              lines: [
+                { sceneIndex: 3, kind: "dialogue", speaker: "Арина", text: "Глава 2 сцена 3 в том же реакторе.", emotion: "thoughtful", intonation: "", action: "", location: "Зал реактора", transition: "fade" },
+                { sceneIndex: 4, kind: "dialogue", speaker: "Командор", text: "Глава 2 сцена 4 снова в реакторе.", emotion: "angry", intonation: "", action: "", location: "Зал реактора", transition: "fade" },
+              ],
+              memoryUpdate: { chapterSummary: "Гл 2", newEvents: [], newlyResolvedThreads: [], newOpenThreads: [], knowledgeUpdates: [], relationshipUpdates: [], itemUpdates: [], nextGoals: [] },
+            });
+          }
+          return buildMockChapterScriptJson(calls);
+        },
+      },
+    });
+
+    const locNameById = new Map(res.analysis.locations.map((l) => [l.id, l.name]));
+    const firstFourScenes = buildScenes(res.analysis).slice(0, 4);
+    expect(firstFourScenes.map((s) => ({ loc: locNameById.get(s.locationId), len: s.lineIds.length, transition: s.transition }))).toEqual([
+      { loc: "Старое депо", len: 1, transition: "cut" },
+      { loc: "Зал реактора", len: 1, transition: "fade" },
+      { loc: "Зал реактора", len: 1, transition: "fade" },
+      { loc: "Зал реактора", len: 1, transition: "fade" },
+    ]);
+
+    const reparsed = analyzeLocal({ text: res.scriptText, language: "ru", scriptSha256: "x", projectCharacters: [] });
+    expect(buildScenes(reparsed).length).toBe(buildScenes(res.analysis).length);
   });
 });

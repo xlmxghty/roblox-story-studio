@@ -60,14 +60,15 @@ export function batchSystemPrompt(lang: StoryGenerationParams["language"], inclu
     "Strict rules:",
     "1. Use ONLY character names from the provided Story Bible. Never invent new named characters.",
     "2. Use ONLY location names from the provided Story Bible.",
+    "3. Set sceneIndex on every line to the integer Scene index from 'Scenes to write in this batch' in non-decreasing order, and set location to that scene's Story Bible location.",
     includeNarrator
-      ? "3. Narration lines are allowed only for brief transitions; set kind='narration' and speaker=null for narration."
-      : "3. DO NOT generate narration or a Narrator. Every line MUST have kind='dialogue'. Solo character thoughts/monologues are dialogue spoken by that character.",
-    `4. emotion must be one of: ${EMOTIONS.join(", ")}.`,
-    "5. emotion, intonation, and action are independent: emotion = feeling ID, intonation = vocal delivery hint (short phrase, can be empty), action = physical gesture/movement (short phrase, can be empty).",
-    "6. Keep dialogue natural, lively, and emotionally engaging for Roblox story viewers.",
-    "7. stateUpdate must be 2-5 concise bullet strings capturing plot events, reveals, and relationship shifts from this batch.",
-    "8. Return JSON only.",
+      ? "4. Narration lines are allowed only for brief transitions; set kind='narration' and speaker=null for narration."
+      : "4. DO NOT generate narration or a Narrator. Every line MUST have kind='dialogue'. Solo character thoughts/monologues are dialogue spoken by that character.",
+    `5. emotion must be one of: ${EMOTIONS.join(", ")}.`,
+    "6. emotion, intonation, and action are independent: emotion = feeling ID, intonation = vocal delivery hint (short phrase, can be empty), action = physical gesture/movement (short phrase, can be empty).",
+    "7. Keep dialogue natural, lively, and emotionally engaging for Roblox story viewers.",
+    "8. stateUpdate must be 2-5 concise bullet strings capturing plot events, reveals, and relationship shifts from this batch.",
+    "9. Return JSON only.",
   ].join("\n");
 }
 

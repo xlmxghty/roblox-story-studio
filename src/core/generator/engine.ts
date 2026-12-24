@@ -17,6 +17,8 @@ import {
   createBuilderFromAnalysis,
   createBuilderFromBible,
   renderScriptFromAnalysis,
+  resolveRawLineSceneIndices,
+  type ValidateSceneIndexOptions,
 } from "./serialize";
 import type {
   BibleCharacter,
@@ -147,7 +149,7 @@ export function validatePlanResponse(raw: string, params: StoryGenerationParams)
   };
 }
 
-export function validateBatchResponse(raw: string): RawGeneratedSceneBatch {
+export function validateBatchResponse(raw: string, opts?: ValidateSceneIndexOptions): RawGeneratedSceneBatch {
   let parsed: unknown;
   try {
     parsed = JSON.parse(extractJson(raw));
@@ -160,11 +162,13 @@ export function validateBatchResponse(raw: string): RawGeneratedSceneBatch {
   }
 
   const problems: string[] = [];
+  const rawSceneIndices: unknown[] = [];
   const lines: RawGeneratedLine[] = [];
   parsed.lines.forEach((r, i) => {
     if (!isObj(r)) return void problems.push(`lines[${i}] must be an object`);
     if (!isStr(r.text) || !r.text.trim()) return void problems.push(`lines[${i}].text is missing`);
     if (r.kind !== "dialogue" && r.kind !== "narration") return void problems.push(`lines[${i}].kind is invalid`);
+    rawSceneIndices.push(r.sceneIndex);
     lines.push({
       kind: r.kind,
       speaker: isStr(r.speaker) && r.speaker.trim() ? r.speaker.trim() : null,
@@ -178,6 +182,14 @@ export function validateBatchResponse(raw: string): RawGeneratedSceneBatch {
   });
 
   if (problems.length > 0) throw new InvalidAiResponse(problems);
+
+  const idxCheck = resolveRawLineSceneIndices(rawSceneIndices, opts);
+  if (idxCheck.problems.length > 0) throw new InvalidAiResponse(idxCheck.problems);
+  idxCheck.sceneIndices.forEach((sceneIdx, idx) => {
+    if (sceneIdx !== undefined) {
+      lines[idx]!.sceneIndex = sceneIdx;
+    }
+  });
 
   const stateUpdate = Array.isArray(parsed.stateUpdate)
     ? parsed.stateUpdate.filter(isStr).map((s) => s.trim()).filter(Boolean)
@@ -196,7 +208,7 @@ async function callWithRetry<T>(
     temperature: number;
     signal?: AbortSignal;
   },
-  validate: (raw: string) => T,
+  validate: (raw: string, attempt: number, maxAttempts: number) => T,
 ): Promise<T> {
   let lastInvalid: InvalidAiResponse | null = null;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -214,7 +226,7 @@ async function callWithRetry<T>(
     });
     if (opts.signal?.aborted) throw new AnalysisCancelled();
     try {
-      return validate(raw);
+      return validate(raw, attempt, MAX_ATTEMPTS);
     } catch (e) {
       if (e instanceof InvalidAiResponse) lastInvalid = e;
       else throw e;
@@ -372,6 +384,7 @@ export async function generateStoryScript(opts: GenerateScriptOptions): Promise<
     });
 
     try {
+      const batchSceneIndices = batchScenes.map((s) => s.index);
       const result = await callWithRetry(
         {
           transport: opts.transport,
@@ -382,13 +395,18 @@ export async function generateStoryScript(opts: GenerateScriptOptions): Promise<
           temperature: SCRIPT_TEMPERATURE,
           signal: opts.signal,
         },
-        validateBatchResponse,
+        (raw, attempt, maxAttempts) =>
+          validateBatchResponse(raw, {
+            expectedSceneIndices: batchSceneIndices,
+            strictSceneIndex: attempt < maxAttempts,
+          }),
       );
 
       appendGeneratedLines(builder, result.lines, {
         bible,
         fallbackLocationName: firstScene.location,
         startNewScene: builder.lines.length > 0,
+        batchScenes,
       });
       for (const s of batchScenes) completed.add(s.index);
       for (const note of result.stateUpdate) rollingSummary.push(note);

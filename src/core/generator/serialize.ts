@@ -1,7 +1,7 @@
 import { AnalysisBuilder } from "../analysis/builder";
 import { cleanName, nameKey } from "../analysis/text";
 import { EMOTIONS, type Analysis, type AnalysisLine, type Emotion, type ReviewReason, type Transition } from "../analysis/types";
-import type { RawGeneratedLine, StoryBible } from "./types";
+import type { RawGeneratedLine, ScenePlanItem, StoryBible } from "./types";
 
 const EMOTION_SET = new Set<string>(EMOTIONS);
 
@@ -59,20 +59,111 @@ export function createBuilderFromAnalysis(analysis: Analysis, bible: StoryBible)
   return b;
 }
 
+export interface ValidateSceneIndexOptions {
+  /** Planned scene indices expected in this batch, in chronological order. */
+  expectedSceneIndices?: readonly number[];
+  /**
+   * When true, malformed, out-of-batch, regressive, or partially omitted `sceneIndex` values
+   * report validation problems so the caller can retry.
+   * Pure legacy responses where NO line provides `sceneIndex` (`undefined` / `null` on all lines)
+   * remain accepted without errors for backward compatibility.
+   * When false, invalid/regressive `sceneIndex` values are sanitized to `undefined`.
+   */
+  strictSceneIndex?: boolean;
+}
+
+export function resolveRawLineSceneIndices(
+  rawIndices: readonly unknown[],
+  opts?: ValidateSceneIndexOptions,
+): { sceneIndices: (number | undefined)[]; problems: string[] } {
+  const hasAnyProvided = rawIndices.some((v) => v !== undefined && v !== null);
+  if (!hasAnyProvided) {
+    return { sceneIndices: rawIndices.map(() => undefined), problems: [] };
+  }
+
+  const expected = opts?.expectedSceneIndices;
+  const posByIndex = expected && expected.length > 0 ? new Map(expected.map((idx, pos) => [idx, pos])) : null;
+  let maxPosSeen = -1;
+  let maxIndexSeen = -Infinity;
+  const sceneIndices: (number | undefined)[] = [];
+  const problems: string[] = [];
+
+  for (let i = 0; i < rawIndices.length; i++) {
+    const raw = rawIndices[i];
+    if (raw === undefined || raw === null) {
+      if (opts?.strictSceneIndex) problems.push(`lines[${i}].sceneIndex is missing`);
+      sceneIndices.push(undefined);
+      continue;
+    }
+    if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1) {
+      if (opts?.strictSceneIndex) problems.push(`lines[${i}].sceneIndex must be a positive integer`);
+      sceneIndices.push(undefined);
+      continue;
+    }
+    if (posByIndex) {
+      const pos = posByIndex.get(raw);
+      if (pos === undefined) {
+        if (opts?.strictSceneIndex) {
+          problems.push(`lines[${i}].sceneIndex=${raw} is not in current batch [${expected!.join(",")}]`);
+        }
+        sceneIndices.push(undefined);
+        continue;
+      }
+      if (pos < maxPosSeen) {
+        if (opts?.strictSceneIndex) {
+          problems.push(`lines[${i}].sceneIndex=${raw} regresses before previous scene in batch`);
+        }
+        sceneIndices.push(undefined);
+        continue;
+      }
+      maxPosSeen = pos;
+      sceneIndices.push(raw);
+    } else {
+      if (raw < maxIndexSeen) {
+        if (opts?.strictSceneIndex) {
+          problems.push(`lines[${i}].sceneIndex=${raw} regresses before previous scene`);
+        }
+        sceneIndices.push(undefined);
+        continue;
+      }
+      maxIndexSeen = raw;
+      sceneIndices.push(raw);
+    }
+  }
+
+  return { sceneIndices, problems };
+}
+
 /**
  * Appends validated raw lines from a generated batch to the AnalysisBuilder.
  * Enforces Story Bible consistency:
  * - Never creates duplicate characters or locations.
  * - Never guesses an unknown speaker (sets speakerId = null, needsReview = true, reviewReason = "unknown_speaker").
  * - Never emits narration or creates Narrator when includeNarrator is false.
+ * - Resolves per-scene boundaries and planned fallback locations from validated `sceneIndex` without guessing on `fade`.
  */
 export function appendGeneratedLines(
   builder: AnalysisBuilder,
   rawLines: RawGeneratedLine[],
-  opts: { bible: StoryBible; fallbackLocationName: string; startNewScene?: boolean },
+  opts: {
+    bible: StoryBible;
+    fallbackLocationName: string;
+    startNewScene?: boolean;
+    batchScenes?: readonly ScenePlanItem[];
+  },
 ): AnalysisLine[] {
   const includeNarrator = Boolean(opts.bible.params.includeNarrator);
   const added: AnalysisLine[] = [];
+
+  const batchSceneByIndex = new Map<number, { scene: ScenePlanItem; pos: number }>();
+  opts.batchScenes?.forEach((scene, pos) => {
+    batchSceneByIndex.set(scene.index, { scene, pos });
+  });
+
+  let activeSceneIndex: number | null = null;
+  let activeScenePos = -1;
+  let activePlannedLocationName: string | null = null;
+  let carryFadeToIncluded = false;
 
   const findCharacter = (rawName: string | null) => {
     if (!rawName || !rawName.trim()) return null;
@@ -85,13 +176,13 @@ export function appendGeneratedLines(
     );
   };
 
-  const findLocation = (rawLoc: string) => {
+  const findLocation = (rawLoc: string, fallbackName: string) => {
     const key = nameKey(cleanName(rawLoc));
     if (key) {
       const hit = builder.locations.find((l) => nameKey(l.name) === key);
       if (hit) return hit;
     }
-    const fallbackKey = nameKey(cleanName(opts.fallbackLocationName));
+    const fallbackKey = nameKey(cleanName(fallbackName));
     const fallback = builder.locations.find((l) => nameKey(l.name) === fallbackKey);
     return fallback ?? builder.activeLocation();
   };
@@ -100,14 +191,47 @@ export function appendGeneratedLines(
     const text = raw.text.trim();
     if (!text) continue;
 
-    const loc = findLocation(raw.location);
+    let advancedWithinBatch = false;
+    if (batchSceneByIndex.size > 0 && typeof raw.sceneIndex === "number" && Number.isInteger(raw.sceneIndex)) {
+      const hit = batchSceneByIndex.get(raw.sceneIndex);
+      if (hit && hit.pos >= activeScenePos) {
+        if (added.length > 0) {
+          if (activeSceneIndex !== null && hit.scene.index !== activeSceneIndex) {
+            advancedWithinBatch = true;
+          } else if (activeSceneIndex === null && hit.pos > 0) {
+            advancedWithinBatch = true;
+          }
+        }
+        activeSceneIndex = hit.scene.index;
+        activeScenePos = hit.pos;
+        activePlannedLocationName = hit.scene.location;
+      }
+    }
+
+    const effectiveFallbackLocation = activePlannedLocationName ?? opts.fallbackLocationName;
+    const loc = findLocation(raw.location, effectiveFallbackLocation);
     const prevLine = builder.lines[builder.lines.length - 1];
-    const sameLocAsPrev = prevLine ? prevLine.locationId === loc.id : false;
-    const explicitBreak = Boolean(opts.startNewScene && added.length === 0 && sameLocAsPrev);
+    let lastIncludedLocId: string | null = null;
+    for (let i = builder.lines.length - 1; i >= 0; i--) {
+      if (builder.lines[i]!.included) {
+        lastIncludedLocId = builder.lines[i]!.locationId;
+        break;
+      }
+    }
+    const isCrossBatchStart = Boolean(opts.startNewScene && added.length === 0);
+    const isSceneBoundary = isCrossBatchStart || advancedWithinBatch;
+    const sameLocAsPrev =
+      (prevLine !== undefined && prevLine.locationId === loc.id) ||
+      (lastIncludedLocId !== null && lastIncludedLocId === loc.id);
+    const explicitBreak = isSceneBoundary && sameLocAsPrev;
     builder.setLocation(loc.name, loc.description, explicitBreak ? { explicitBreak: true } : undefined);
 
+    const rawTrans = asTransition(raw.transition);
     const wantsNarration = raw.kind === "narration" && includeNarrator;
     if (wantsNarration) {
+      if (isSceneBoundary && rawTrans === "fade") {
+        carryFadeToIncluded = true;
+      }
       const narrator = builder.narrator();
       added.push(
         builder.line({
@@ -118,7 +242,7 @@ export function appendGeneratedLines(
           intonation: raw.intonation.trim(),
           action: raw.action.trim(),
           locationId: loc.id,
-          transition: asTransition(raw.transition),
+          transition: rawTrans,
           included: false,
           needsReview: false,
           reviewReason: null,
@@ -127,6 +251,12 @@ export function appendGeneratedLines(
       );
       continue;
     }
+
+    if (isSceneBoundary) {
+      carryFadeToIncluded = false;
+    }
+    const effectiveTrans: Transition = carryFadeToIncluded && rawTrans === "cut" ? "fade" : rawTrans;
+    carryFadeToIncluded = false;
 
     const speaker = findCharacter(raw.speaker);
     const reason: ReviewReason | null = speaker ? null : "unknown_speaker";
@@ -140,7 +270,7 @@ export function appendGeneratedLines(
         intonation: raw.intonation.trim(),
         action: raw.action.trim(),
         locationId: loc.id,
-        transition: asTransition(raw.transition),
+        transition: effectiveTrans,
         included: true,
         needsReview: reason !== null,
         reviewReason: reason,

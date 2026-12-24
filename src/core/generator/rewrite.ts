@@ -9,7 +9,7 @@ import { cleanName, nameKey } from "../analysis/text";
 import { EMOTIONS, type Analysis, type AnalysisLine, type Emotion, type ReviewReason, type Transition } from "../analysis/types";
 import { sha256Hex } from "../hash";
 import { computeBatchTarget } from "./pacing";
-import { SCENE_BATCH_SCHEMA } from "./schemas";
+import { REWRITE_BATCH_SCHEMA } from "./schemas";
 import {
   appendGeneratedLines,
   createBuilderFromAnalysis,
@@ -439,7 +439,7 @@ async function rewriteLineRange(opts: {
       model,
       system: systemRewritePrompt(opts.analysis.language, includeNarrator),
       prompt: promptParts.join("\n\n"),
-      schema: SCENE_BATCH_SCHEMA as unknown as Record<string, unknown>,
+      schema: REWRITE_BATCH_SCHEMA as unknown as Record<string, unknown>,
       signal: opts.signal,
     },
     validateBatch,
@@ -702,7 +702,7 @@ export async function continueStory(opts: {
       model,
       system: systemRewritePrompt(opts.analysis.language, includeNarrator),
       prompt: promptParts.join("\n\n"),
-      schema: SCENE_BATCH_SCHEMA as unknown as Record<string, unknown>,
+      schema: REWRITE_BATCH_SCHEMA as unknown as Record<string, unknown>,
       signal: opts.signal,
     },
     validateBatch,

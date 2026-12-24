@@ -416,4 +416,268 @@ describe("generator engine", () => {
     const reparsed = analyzeLocal({ text: res.scriptText, language: "en", scriptSha256: "x", projectCharacters: [] });
     expect(buildScenes(reparsed).map((s) => s.lineIds.length)).toEqual([2, 2]);
   });
+
+  it("splits same-location scenes inside a single multi-scene batch via validated sceneIndex and round-trips story.txt", async () => {
+    const planJson = JSON.stringify({
+      title: "Room 404",
+      synopsis: "Two scenes in one batch sharing the same room.",
+      characters: [
+        { name: "Alex", aliases: [], role: "lead", voiceNote: "" },
+        { name: "Mia", aliases: [], role: "co-lead", voiceNote: "" },
+      ],
+      locations: [{ name: "Room 404", description: "Dim locked room" }],
+      scenes: [
+        { index: 1, title: "Locked In", location: "Room 404", participants: ["Alex", "Mia"], summary: "Check door", transition: "cut" },
+        { index: 2, title: "Hours Later", location: "Room 404", participants: ["Alex", "Mia"], summary: "Lights flicker", transition: "fade" },
+      ],
+    });
+
+    const singleBatchJson = JSON.stringify({
+      lines: [
+        { sceneIndex: 1, kind: "dialogue", speaker: "Alex", text: "The handle will not turn.", emotion: "scared", intonation: "", action: "", location: "Room 404", transition: "cut" },
+        { sceneIndex: 1, kind: "dialogue", speaker: "Mia", text: "Try the spare key.", emotion: "thoughtful", intonation: "", action: "", location: "Room 404", transition: "cut" },
+        { sceneIndex: 2, kind: "dialogue", speaker: "Mia", text: "The lights just went out!", emotion: "surprised", intonation: "", action: "", location: "", transition: "fade" },
+        { sceneIndex: 2, kind: "dialogue", speaker: "Alex", text: "Stay close to me.", emotion: "scared", intonation: "", action: "", location: "Room 404", transition: "cut" },
+      ],
+      stateUpdate: ["Lights went out in Room 404."],
+    });
+
+    const bible = await generateStoryPlan({
+      params: { ...SAMPLE_PARAMS_RU, language: "en", characterCount: 2 },
+      transport: { async generate() { return planJson; } },
+    });
+
+    const capturedSchemas: Record<string, unknown>[] = [];
+    let calls = 0;
+    const res = await generateStoryScript({
+      bible,
+      scenesPerBatch: 3, // both scenes in ONE batch
+      transport: {
+        async generate(req) {
+          calls++;
+          if (req.schema) capturedSchemas.push(req.schema);
+          return singleBatchJson;
+        },
+      },
+    });
+
+    expect(calls).toBe(1);
+    const lineItemSchema = ((capturedSchemas[0]?.properties as Record<string, unknown>)?.lines as Record<string, unknown>)
+      ?.items as { required?: string[] };
+    expect(lineItemSchema?.required).toContain("sceneIndex");
+
+    const directScenes = buildScenes(res.analysis);
+    expect(directScenes).toHaveLength(2);
+    expect(directScenes.map((s) => ({ len: s.lineIds.length, firstUse: s.firstUse, transition: s.transition }))).toEqual([
+      { len: 2, firstUse: true, transition: "cut" },
+      { len: 2, firstUse: false, transition: "fade" },
+    ]);
+
+    expect(res.scriptText.match(/\[Location: Room 404/g)).toHaveLength(2);
+    const reparsed = analyzeLocal({ text: res.scriptText, language: "en", scriptSha256: "x", projectCharacters: [] });
+    expect(buildScenes(reparsed).map((s) => s.lineIds.length)).toEqual([2, 2]);
+  });
+
+  it("selects each planned scene's own fallback location in a multi-scene batch when line location is missing or unknown", async () => {
+    const planJson = JSON.stringify({
+      title: "Escape 404",
+      synopsis: "Room -> Hallway -> Room in one batch.",
+      characters: [
+        { name: "Alex", aliases: [], role: "lead", voiceNote: "" },
+        { name: "Mia", aliases: [], role: "co-lead", voiceNote: "" },
+      ],
+      locations: [
+        { name: "Room 404", description: "Dim locked room" },
+        { name: "Hallway", description: "Long dark corridor" },
+      ],
+      scenes: [
+        { index: 1, title: "Start", location: "Room 404", participants: ["Alex", "Mia"], summary: "Open vent", transition: "cut" },
+        { index: 2, title: "Corridor Run", location: "Hallway", participants: ["Alex", "Mia"], summary: "Run outside", transition: "fade" },
+        { index: 3, title: "Return", location: "Room 404", participants: ["Alex", "Mia"], summary: "Grab map", transition: "cut" },
+      ],
+    });
+
+    const batchJson = JSON.stringify({
+      lines: [
+        { sceneIndex: 1, kind: "dialogue", speaker: "Alex", text: "Climb through the vent.", emotion: "excited", intonation: "", action: "", location: "", transition: "cut" },
+        // Missing & unknown locations on Scene 2 must fall back to Scene 2's planned "Hallway", NOT Scene 1's "Room 404"
+        { sceneIndex: 2, kind: "dialogue", speaker: "Mia", text: "The corridor stretches forever.", emotion: "scared", intonation: "", action: "", location: "", transition: "fade" },
+        { sceneIndex: 2, kind: "dialogue", speaker: "Alex", text: "Wait, I forgot the map!", emotion: "surprised", intonation: "", action: "", location: "UnlistedPlace", transition: "cut" },
+        // Scene 3 returns to Room 404 even when location is empty
+        { sceneIndex: 3, kind: "dialogue", speaker: "Mia", text: "Got it off the desk!", emotion: "happy", intonation: "", action: "", location: "", transition: "cut" },
+      ],
+      stateUpdate: ["Retrieved the map."],
+    });
+
+    const bible = await generateStoryPlan({
+      params: { ...SAMPLE_PARAMS_RU, language: "en", characterCount: 2 },
+      transport: { async generate() { return planJson; } },
+    });
+
+    const res = await generateStoryScript({
+      bible,
+      scenesPerBatch: 3,
+      transport: { async generate() { return batchJson; } },
+    });
+
+    const locNameById = new Map(res.analysis.locations.map((l) => [l.id, l.name]));
+    const directScenes = buildScenes(res.analysis);
+    expect(
+      directScenes.map((s) => ({
+        loc: locNameById.get(s.locationId),
+        len: s.lineIds.length,
+        firstUse: s.firstUse,
+        transition: s.transition,
+      })),
+    ).toEqual([
+      { loc: "Room 404", len: 1, firstUse: true, transition: "cut" },
+      { loc: "Hallway", len: 2, firstUse: true, transition: "fade" },
+      { loc: "Room 404", len: 1, firstUse: false, transition: "cut" },
+    ]);
+
+    const reparsed = analyzeLocal({ text: res.scriptText, language: "en", scriptSha256: "x", projectCharacters: [] });
+    expect(buildScenes(reparsed).map((s) => s.lineIds.length)).toEqual([1, 2, 1]);
+  });
+
+  it("retries on invalid or partially missing sceneIndex and recovers cleanly on retry without duplicate breaks", async () => {
+    const planJson = JSON.stringify({
+      title: "Room 404",
+      synopsis: "Retry on malformed sceneIndex.",
+      characters: [
+        { name: "Alex", aliases: [], role: "lead", voiceNote: "" },
+        { name: "Mia", aliases: [], role: "co-lead", voiceNote: "" },
+      ],
+      locations: [{ name: "Room 404", description: "Dim locked room" }],
+      scenes: [
+        { index: 1, title: "Part 1", location: "Room 404", participants: ["Alex", "Mia"], summary: "One", transition: "cut" },
+        { index: 2, title: "Part 2", location: "Room 404", participants: ["Alex", "Mia"], summary: "Two", transition: "fade" },
+      ],
+    });
+
+    const badAttemptJson = JSON.stringify({
+      lines: [
+        { sceneIndex: 1, kind: "dialogue", speaker: "Alex", text: "First try line 1.", emotion: "neutral", intonation: "", action: "", location: "Room 404", transition: "cut" },
+        { kind: "dialogue", speaker: "Mia", text: "Missing sceneIndex here.", emotion: "neutral", intonation: "", action: "", location: "Room 404", transition: "cut" },
+        { sceneIndex: 99, kind: "dialogue", speaker: "Alex", text: "Out-of-batch sceneIndex 99.", emotion: "scared", intonation: "", action: "", location: "Room 404", transition: "fade" },
+      ],
+      stateUpdate: ["Bad attempt."],
+    });
+
+    const goodAttemptJson = JSON.stringify({
+      lines: [
+        { sceneIndex: 1, kind: "dialogue", speaker: "Alex", text: "Clean scene 1.", emotion: "neutral", intonation: "", action: "", location: "Room 404", transition: "cut" },
+        { sceneIndex: 2, kind: "dialogue", speaker: "Mia", text: "Clean scene 2.", emotion: "scared", intonation: "", action: "", location: "Room 404", transition: "fade" },
+      ],
+      stateUpdate: ["Clean retry."],
+    });
+
+    const bible = await generateStoryPlan({
+      params: { ...SAMPLE_PARAMS_RU, language: "en", characterCount: 2 },
+      transport: { async generate() { return planJson; } },
+    });
+
+    const prompts: string[] = [];
+    let attempt = 0;
+    const res = await generateStoryScript({
+      bible,
+      scenesPerBatch: 2,
+      transport: {
+        async generate(req) {
+          attempt++;
+          prompts.push(req.prompt);
+          return attempt === 1 ? badAttemptJson : goodAttemptJson;
+        },
+      },
+    });
+
+    expect(attempt).toBe(2);
+    expect(prompts[1]).toContain("sceneIndex");
+    expect(res.analysis.lines).toHaveLength(2);
+    const scenes = buildScenes(res.analysis);
+    expect(scenes).toHaveLength(2);
+    expect(scenes[1]!.transition).toBe("fade");
+  });
+
+  it("falls back compatibly on persistent invalid/missing sceneIndex and legacy responses without guessing boundaries by fade", async () => {
+    const planJson = JSON.stringify({
+      title: "Room 404",
+      synopsis: "Fallback safety without fade guessing.",
+      characters: [
+        { name: "Alex", aliases: [], role: "lead", voiceNote: "" },
+        { name: "Mia", aliases: [], role: "co-lead", voiceNote: "" },
+      ],
+      locations: [{ name: "Room 404", description: "Dim locked room" }],
+      scenes: [
+        { index: 1, title: "Part 1", location: "Room 404", participants: ["Alex", "Mia"], summary: "One", transition: "cut" },
+        { index: 2, title: "Part 2", location: "Room 404", participants: ["Alex", "Mia"], summary: "Two", transition: "fade" },
+      ],
+    });
+
+    const bible = await generateStoryPlan({
+      params: { ...SAMPLE_PARAMS_RU, language: "en", characterCount: 2 },
+      transport: { async generate() { return planJson; } },
+    });
+
+    // 1) Pure legacy response (no sceneIndex anywhere, even with transition="fade"): 1 call, 1 scene, never splits on fade
+    let legacyCalls = 0;
+    const legacyJson = JSON.stringify({
+      lines: [
+        { kind: "dialogue", speaker: "Alex", text: "Legacy line one.", emotion: "neutral", intonation: "", action: "", location: "Room 404", transition: "cut" },
+        { kind: "dialogue", speaker: "Mia", text: "Legacy line two with fade.", emotion: "scared", intonation: "", action: "", location: "Room 404", transition: "fade" },
+      ],
+      stateUpdate: ["Legacy batch."],
+    });
+    const legacyRes = await generateStoryScript({
+      bible,
+      scenesPerBatch: 2,
+      transport: {
+        async generate() {
+          legacyCalls++;
+          return legacyJson;
+        },
+      },
+    });
+    expect(legacyCalls).toBe(1);
+    expect(buildScenes(legacyRes.analysis)).toHaveLength(1);
+
+    // 2) Persistent malformed/out-of-range/regressive sceneIndex across all retries: degrades gracefully without crashing or splitting on fade
+    let invalidCalls = 0;
+    const persistentInvalidJson = JSON.stringify({
+      lines: [
+        { sceneIndex: "bad", kind: "dialogue", speaker: "Alex", text: "Bad string index.", emotion: "neutral", intonation: "", action: "", location: "", transition: "cut" },
+        { sceneIndex: 999, kind: "dialogue", speaker: "Mia", text: "Unknown index with fade.", emotion: "scared", intonation: "", action: "", location: "", transition: "fade" },
+        { kind: "dialogue", speaker: "Alex", text: "Omitted index with fade.", emotion: "scared", intonation: "", action: "", location: "", transition: "fade" },
+      ],
+      stateUpdate: ["Fallback completed."],
+    });
+    const fallbackRes = await generateStoryScript({
+      bible,
+      scenesPerBatch: 2,
+      transport: {
+        async generate() {
+          invalidCalls++;
+          return persistentInvalidJson;
+        },
+      },
+    });
+    expect(invalidCalls).toBe(3); // retried before graceful fallback
+    expect(fallbackRes.state.status).toBe("completed");
+    expect(buildScenes(fallbackRes.analysis)).toHaveLength(1);
+
+    // 3) Regressive sceneIndex (1 -> 2 -> 1) across retries: keeps valid 1 -> 2 split, ignores regressive trailing 1 instead of creating a bogus 3rd scene
+    const regressiveJson = JSON.stringify({
+      lines: [
+        { sceneIndex: 1, kind: "dialogue", speaker: "Alex", text: "Scene 1 line.", emotion: "neutral", intonation: "", action: "", location: "Room 404", transition: "cut" },
+        { sceneIndex: 2, kind: "dialogue", speaker: "Mia", text: "Scene 2 line.", emotion: "scared", intonation: "", action: "", location: "Room 404", transition: "fade" },
+        { sceneIndex: 1, kind: "dialogue", speaker: "Alex", text: "Regressed index stays in scene 2.", emotion: "scared", intonation: "", action: "", location: "Room 404", transition: "fade" },
+      ],
+      stateUpdate: ["Regressive index handled."],
+    });
+    const regressiveRes = await generateStoryScript({
+      bible,
+      scenesPerBatch: 2,
+      transport: { async generate() { return regressiveJson; } },
+    });
+    expect(buildScenes(regressiveRes.analysis).map((s) => s.lineIds.length)).toEqual([1, 2]);
+  });
 });
