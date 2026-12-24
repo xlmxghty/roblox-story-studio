@@ -616,7 +616,7 @@ export const ru: Dict = {
   shortsReason_cliffhanger_pull: "Сильная интрига продолжения",
   shortsReason_rich_visual_scene: "Визуально насыщенная сцена",
   shortsReason_story_context: "Связующий контекст",
-  shortsSpoilerSafe: "Без спойлеров",
+  shortsSpoilerSafe: "Низкий риск спойлера",
   shortsSpoilerWarn: "Риск спойлера",
   shortsSpoilerBlocked: "Спойлер развязки (защищено)",
   shortsSpoilerCat_ending_zone: "финальная сцена",

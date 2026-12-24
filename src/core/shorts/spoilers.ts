@@ -107,6 +107,11 @@ const RESOLUTION_EXPLANATION_PATTERNS: RegExp[] = [
     "that explains everything",
     "the mystery is solved",
   ]),
+  // Generic twist explanations: "it was all just a test/trick/setup..." (declares what the whole situation really was).
+  unicodePhraseRe([
+    "(?:это|всё это|все это)\\s+(?:было|была|был)\\s+(?:всего лишь\\s+|лишь\\s+|просто\\s+|только\\s+)?(?:\\p{L}+\\s+)?(?:проверк\\p{L}*|испытани\\p{L}*|ловушк\\p{L}*|розыгрыш\\p{L}*|подстав\\p{L}*|спектакл\\p{L}*|инсценировк\\p{L}*|учени\\p{L}*|тест\\p{L}*)",
+    "(?:it|this|that|the whole thing)\\s+(?:was|were)\\s+(?:all\\s+)?(?:just\\s+|only\\s+|never\\s+anything\\s+but\\s+)?(?:a|an)\\s+(?:[\\p{L}-]+\\s+){0,2}(?:test|trick|setup|set-up|prank|ruse|drill|act|hoax|experiment|staged\\s+\\p{L}+)",
+  ]),
 ];
 
 function extractSignificantStems(text: string): string[] {
@@ -131,11 +136,48 @@ function isPureOpenQuestion(text: string): boolean {
 export interface EvaluateSpoilerInput {
   lines: AnalysisLine[];
   storyPosition: number;
+  /** Normalized position of the LAST line of the beat (defaults to `storyPosition`). */
+  endStoryPosition?: number;
+  context?: ReturnType<typeof spoilerContext>;
   sceneIndex: number;
   totalScenes: number;
   analysis: Analysis;
   bible?: StoryBible | null;
   chapterManifest?: ChapterManifest | null;
+}
+
+/** Minimum included lines before position-only ending protection applies (keeps tiny 2–3 line scripts usable). */
+const MIN_LINES_FOR_POSITION_ZONE = 4;
+/** Final share of the story treated as the resolution zone regardless of how many scenes/locations it has. */
+const ENDING_ZONE_START = 0.85;
+/** Pre-resolution approach zone: never auto-selected and never reported as spoiler-free. */
+const APPROACH_ZONE_START = 0.70;
+const MIN_LINES_FOR_APPROACH_ZONE = 6;
+/** A speaker who first talks this late in a multi-speaker story is likely a reveal (culprit / mastermind / twist). */
+const LATE_SPEAKER_START = 0.65;
+
+export function spoilerContext(analysis: Analysis) {
+  const included = analysis.lines.filter(l => l.included);
+  return { totalIncluded: included.length, lateSpeakers: lateIntroducedSpeakers(analysis, included) };
+}
+
+function lateIntroducedSpeakers(analysis: Analysis, included: AnalysisLine[]): Set<string> {
+  const out = new Set<string>();
+  if (included.length < MIN_LINES_FOR_APPROACH_ZONE) return out;
+  const firstIdx = new Map<string, number>();
+  included.forEach((l, idx) => {
+    if (l.speakerId && !firstIdx.has(l.speakerId)) firstIdx.set(l.speakerId, idx);
+  });
+  const narratorIds = new Set(analysis.characters.filter((c) => c.kind === "narrator").map((c) => c.id));
+  const earlySpeakers = [...firstIdx.entries()].filter(
+    ([id, idx]) => !narratorIds.has(id) && idx / (included.length - 1) < LATE_SPEAKER_START,
+  );
+  if (earlySpeakers.length < 1) return out;
+  for (const [id, idx] of firstIdx) {
+    if (narratorIds.has(id)) continue;
+    if (idx / (included.length - 1) >= LATE_SPEAKER_START) out.add(id);
+  }
+  return out;
 }
 
 export interface SpoilerEvaluation {
@@ -153,16 +195,25 @@ export interface SpoilerEvaluation {
  * 4. Cross-checking against `StoryBible` secrets, climax/resolution summaries, and `ChapterManifest` resolved threads.
  */
 export function evaluateSpoilerRisk(input: EvaluateSpoilerInput): SpoilerEvaluation {
-  const { lines, storyPosition, sceneIndex, totalScenes, bible, chapterManifest } = input;
+  const { lines, storyPosition, sceneIndex, totalScenes, bible, chapterManifest, analysis } = input;
+  const endPos = Math.max(storyPosition, input.endStoryPosition ?? storyPosition);
   const combinedText = lines.map((l) => l.text).join(" ");
+  // Stage directions can also reveal (e.g. "unmasks", "reveals the plan"), so semantic checks include them.
+  const semanticText = lines
+    .map((l) => [l.text, l.action, l.intonation].filter((s) => s && s.trim()).join(" "))
+    .join(" ");
   const openQuestionOnly = lines.every((l) => isPureOpenQuestion(l.text));
+  const { totalIncluded, lateSpeakers } = input.context ?? spoilerContext(analysis);
 
   const reasons = new Set<SpoilerCategory>();
   let score = 0;
 
-  // 1. Structural ending zone check (never just grab final scenes or final chapter resolution)
+  // 1. Structural ending zone check (never just grab final scenes or final chapter resolution).
+  // Position-based protection is independent of scene count, so single-location stories are guarded too.
   const isFinalScene = totalScenes >= 4 && sceneIndex >= totalScenes - 1;
-  const isLateResolutionPos = totalScenes >= 3 && storyPosition >= 0.85;
+  const isLateResolutionPos =
+    (totalScenes >= 3 || totalIncluded >= MIN_LINES_FOR_POSITION_ZONE) && endPos >= ENDING_ZONE_START;
+  const isApproachZone = totalIncluded >= MIN_LINES_FOR_APPROACH_ZONE && endPos >= APPROACH_ZONE_START;
 
   let isFinalChapter = false;
   if (chapterManifest && chapterManifest.chapters.length >= 4) {
@@ -178,30 +229,37 @@ export function evaluateSpoilerRisk(input: EvaluateSpoilerInput): SpoilerEvaluat
   if (isFinalScene || isLateResolutionPos || isFinalChapter) {
     reasons.add("ending_zone");
     score += isFinalScene || isFinalChapter ? 68 : 55;
-  } else if (totalScenes >= 5 && storyPosition >= 0.78) {
-    // Late pre-finale warning zone
-    score += 22;
+  } else if (isApproachZone) {
+    // Pre-resolution approach: uncertain, so it is reported as a risk (warning) and excluded from auto-assembly.
+    reasons.add("ending_zone");
+    score += 30;
+  }
+
+  // 1b. Late-introduced speaker (first speaks in the last third of a multi-speaker story): likely a hidden culprit/twist.
+  if (lines.some((l) => l.speakerId && lateSpeakers.has(l.speakerId))) {
+    reasons.add("hidden_culprit");
+    score += 32;
   }
 
   // 2. Discourse-aware semantic reveal checks (open questions without declarative statements do NOT count as reveals)
   if (!openQuestionOnly) {
-    if (matchesAny(combinedText, MYSTERY_REVEAL_PATTERNS)) {
+    if (matchesAny(semanticText, MYSTERY_REVEAL_PATTERNS)) {
       reasons.add("mystery_reveal");
       score += storyPosition >= 0.45 ? 65 : 42;
     }
-    if (matchesAny(combinedText, HIDDEN_CULPRIT_PATTERNS)) {
+    if (matchesAny(semanticText, HIDDEN_CULPRIT_PATTERNS)) {
       reasons.add("hidden_culprit");
       score += 72;
     }
-    if (matchesAny(combinedText, CONFLICT_OUTCOME_PATTERNS)) {
+    if (matchesAny(semanticText, CONFLICT_OUTCOME_PATTERNS)) {
       reasons.add("conflict_outcome");
       score += 75;
     }
-    if (matchesAny(combinedText, FINAL_CONFESSION_PATTERNS)) {
+    if (matchesAny(semanticText, FINAL_CONFESSION_PATTERNS)) {
       reasons.add("final_confession");
       score += 68;
     }
-    if (matchesAny(combinedText, RESOLUTION_EXPLANATION_PATTERNS)) {
+    if (matchesAny(semanticText, RESOLUTION_EXPLANATION_PATTERNS)) {
       reasons.add("resolution_explanation");
       score += 64;
     }
@@ -259,5 +317,25 @@ export function evaluateSpoilerRisk(input: EvaluateSpoilerInput): SpoilerEvaluat
     spoilerRisk,
     spoilerScore: clampedScore,
     spoilerReasons: [...reasons],
+  };
+}
+
+const RISK_RANK: Record<SpoilerRisk, number> = { safe: 0, warning: 1, blocked: 2 };
+
+/**
+ * Honest display risk for a saved trailer clip: the more severe of the stored risk and the live re-evaluation
+ * of the same candidate. Never downgrades a stored warning, and never mutates saved plans (old projects keep
+ * their manifest byte-identical while the UI stops claiming "no spoilers" for moments now detected as risky).
+ */
+export function resolveDisplayedSpoiler(
+  stored: { spoilerRisk: SpoilerRisk; spoilerReasons: SpoilerCategory[] },
+  live?: { spoilerRisk: SpoilerRisk; spoilerReasons: SpoilerCategory[] } | null,
+): { spoilerRisk: SpoilerRisk; spoilerReasons: SpoilerCategory[] } {
+  if (!live || RISK_RANK[live.spoilerRisk] <= RISK_RANK[stored.spoilerRisk]) {
+    return { spoilerRisk: stored.spoilerRisk, spoilerReasons: [...stored.spoilerReasons] };
+  }
+  return {
+    spoilerRisk: live.spoilerRisk,
+    spoilerReasons: [...new Set([...stored.spoilerReasons, ...live.spoilerReasons])],
   };
 }

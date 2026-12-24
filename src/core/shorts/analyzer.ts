@@ -5,7 +5,7 @@ import type { AudioManifest } from "../audio/types";
 import type { BackgroundManifest } from "../backgrounds/types";
 import type { ChapterManifest } from "../chapters/types";
 import type { StoryBible } from "../generator/types";
-import { evaluateSpoilerRisk } from "./spoilers";
+import { evaluateSpoilerRisk, spoilerContext } from "./spoilers";
 import type { TrailerCandidate, TrailerPhase, TrailerScoreDimensions } from "./types";
 
 const EMOTION_INTENSITY: Record<Emotion, number> = {
@@ -105,6 +105,7 @@ export function analyzeTrailerCandidates(opts: AnalyzeTrailerCandidatesOptions):
   const charById = new Map(analysis.characters.map((c) => [c.id, c]));
   const locById = new Map(analysis.locations.map((l) => [l.id, l]));
 
+  const context = spoilerContext(analysis);
   const includedLines = analysis.lines.filter((l) => l.included);
   if (includedLines.length === 0) return [];
   const globalIndexById = new Map(includedLines.map((l, idx) => [l.id, idx]));
@@ -149,6 +150,8 @@ export function analyzeTrailerCandidates(opts: AnalyzeTrailerCandidatesOptions):
       const globalIdx = globalIndexById.get(firstLine.id) ?? 0;
       const prevGlobalLine = globalIdx > 0 ? includedLines[globalIdx - 1] : null;
       const storyPosition = totalIncluded <= 1 ? 0 : globalIdx / (totalIncluded - 1);
+      const lastGlobalIdx = globalIndexById.get(lastLine.id) ?? globalIdx;
+      const endStoryPosition = totalIncluded <= 1 ? 0 : lastGlobalIdx / (totalIncluded - 1);
 
       let speechDurationMs = 0;
       let allRealWav = true;
@@ -305,6 +308,8 @@ export function analyzeTrailerCandidates(opts: AnalyzeTrailerCandidatesOptions):
       const spoiler = evaluateSpoilerRisk({
         lines: unitLines,
         storyPosition,
+        endStoryPosition,
+        context,
         sceneIndex: sIdx,
         totalScenes: scenes.length,
         analysis,

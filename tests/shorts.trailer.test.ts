@@ -16,7 +16,7 @@ import {
   SpoilerConfirmationRequiredError,
 } from "../src/core/shorts/assembler";
 import { computePlanLineOverlap, generateShortsFactoryConcepts } from "../src/core/shorts/factory";
-import { evaluateSpoilerRisk } from "../src/core/shorts/spoilers";
+import { evaluateSpoilerRisk, resolveDisplayedSpoiler } from "../src/core/shorts/spoilers";
 import { buildExportSegments, exportProjectVideo } from "../src/core/video/exporter";
 import { motionScale, openingMotion, pushInsByLine } from "../src/core/video/motion";
 import { generateSrt } from "../src/core/video/srt";
@@ -612,5 +612,49 @@ describe("V4.1 & V4.5 — Shorts Trailer Maker (45s) & Shorts Factory", () => {
         expect(overlap).toBeLessThan(0.85);
       }
     }
+  });
+});
+
+describe("Short single-location stories", () => {
+  function story(texts: string[]) {
+    const b = new AnalysisBuilder("en");
+    const speakerId = b.character("Lee").id;
+    b.setLocation("Station");
+    for (const text of texts) b.line({ kind: "dialogue", speakerId, text, origin: "ai" });
+    return b.build({ method: "gemini-generated", scriptSha256: "fixture", now: "2026-12-14T12:00:00Z" });
+  }
+
+  it("keeps the reveal and beats overlapping it out of Trailer and Factory, including saved risk labels", () => {
+    const analysis = story([
+      "Why is the gate locked?", "We have a minute!", "Where is the key?",
+      "Run to the platform!", "Someone is watching us.", "Can you hear that?",
+      "Who is behind the window?", "The guard is laughing on the radio.",
+      "It was all a clever trick.", "The train is leaving!",
+      "We can go home.",
+    ]);
+    const reveal = analysis.lines.slice(7).map(l => l.id);
+    const candidates = analyzeTrailerCandidates({ analysis });
+    const overlapping = candidates.filter(c => c.lineIds.some(id => reveal.includes(id)));
+    expect(overlapping.some(c => c.lineIds[0] === analysis.lines[6]!.id)).toBe(true);
+    expect(overlapping.every(c => c.spoilerRisk !== "safe")).toBe(true);
+    const twist = candidates.find(c => c.candidateId === reveal[1])!;
+    expect(twist.spoilerReasons).toContain("resolution_explanation");
+    const saved = { spoilerRisk: "safe" as const, spoilerReasons: [] };
+    expect(resolveDisplayedSpoiler(saved, twist).spoilerRisk).toBe("blocked");
+    expect(resolveDisplayedSpoiler(twist, saved).spoilerRisk).toBe("blocked");
+    expect(saved.spoilerRisk).toBe("safe");
+    const concepts = generateShortsFactoryConcepts({ analysis });
+    expect(concepts.length).toBeGreaterThan(0);
+    for (const plan of [assembleShortsTrailer({ analysis }), ...concepts]) {
+      expect(plan.clips.length).toBeGreaterThan(0);
+      expect(plan.clips.flatMap(c => c.lineIds).some(id => reveal.includes(id))).toBe(false);
+    }
+  });
+
+  it("keeps an ordinary short question and reply usable", () => {
+    const analysis = story(["Where did you park?", "Near the station."]);
+    const plan = assembleShortsTrailer({ analysis });
+    expect(plan.clips.flatMap(c => c.lineIds)).toHaveLength(2);
+    expect(plan.clips.every(c => c.spoilerRisk === "safe")).toBe(true);
   });
 });

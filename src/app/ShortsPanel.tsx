@@ -9,6 +9,7 @@ import type { ChapterManifest } from "../core/chapters/types";
 import { join } from "../core/fs";
 import type { StoryBible } from "../core/generator/types";
 import { slugify } from "../core/repository";
+import { resolveDisplayedSpoiler } from "../core/shorts/spoilers";
 import { analyzeTrailerCandidates } from "../core/shorts/analyzer";
 import {
   appendTrailerCandidate,
@@ -194,6 +195,10 @@ export function ShortsPanel(props: {
         : [],
     [analysis, audioManifest, backgroundManifest, audioFileExists, bible, chapterManifest],
   );
+
+  const liveById = useMemo(() => new Map(candidates.map(c => [c.candidateId, c])), [candidates]);
+  const displayedRisk = (clip: ShortsTrailerPlan["clips"][number]) =>
+    resolveDisplayedSpoiler(clip, liveById.get(clip.candidateId));
 
   // Load saved ShortsManifest or auto-assemble initial 45s trailer cleanly
   useEffect(() => {
@@ -597,6 +602,8 @@ export function ShortsPanel(props: {
               audioFileExists,
             });
             const uniquenessPct = Math.max(0, Math.round((1 - (plan.overlapRatio ?? 0)) * 100));
+            const risks = plan.clips.map(clip => displayedRisk(clip).spoilerRisk);
+            const risk = risks.includes("blocked") ? "blocked" : risks.includes("warning") ? "warning" : "safe";
             const firstText = tl.lines[0]?.text ?? "";
             const lastText = tl.lines[tl.lines.length - 1]?.text ?? "";
 
@@ -610,6 +617,9 @@ export function ShortsPanel(props: {
                 <div className="row between wrap">
                   <div className="row wrap">
                     <strong>{t(ANGLE_KEY[plan.angle])}</strong>
+                    {risk !== "safe" && (
+                      <span className="badge warn">{t(risk === "blocked" ? "shortsSpoilerBlocked" : "shortsSpoilerWarn")}</span>
+                    )}
                     <span className="badge">9:16 · {formatDurationMs(tl.totalDurationMs, true)}</span>
                     <span className="badge muted">
                       {t("shortsFactoryDiversityBadge", { pct: uniquenessPct })}
@@ -840,12 +850,13 @@ export function ShortsPanel(props: {
                 .filter(Boolean)
                 .join(" — ");
 
+              const risk = displayedRisk(clip);
               const spoilerBadge =
-                clip.spoilerRisk === "safe"
+                risk.spoilerRisk === "safe"
                   ? t("shortsSpoilerSafe")
-                  : clip.spoilerRisk === "warning"
-                    ? `${t("shortsSpoilerWarn")} (${formatSpoilerReasons(clip.spoilerReasons)})`
-                    : `${t("shortsSpoilerBlocked")} (${formatSpoilerReasons(clip.spoilerReasons)})`;
+                  : risk.spoilerRisk === "warning"
+                    ? `${t("shortsSpoilerWarn")} (${formatSpoilerReasons(risk.spoilerReasons)})`
+                    : `${t("shortsSpoilerBlocked")} (${formatSpoilerReasons(risk.spoilerReasons)})`;
 
               return (
                 <div
@@ -858,7 +869,7 @@ export function ShortsPanel(props: {
                     <div className="row wrap">
                       <strong>#{idx + 1}</strong>
                       <span className="badge">{t(PHASE_KEY[clip.phase])}</span>
-                      <span className={clip.spoilerRisk === "safe" ? "badge muted" : "badge warn"}>
+                      <span className={risk.spoilerRisk === "safe" ? "badge muted" : "badge warn"}>
                         {spoilerBadge}
                       </span>
                       {clip.selectionReasons.map((r) => (

@@ -614,7 +614,7 @@ export const en = {
   shortsReason_cliffhanger_pull: "Strong cliffhanger pull",
   shortsReason_rich_visual_scene: "Visually rich scene",
   shortsReason_story_context: "Story context",
-  shortsSpoilerSafe: "Spoiler-safe",
+  shortsSpoilerSafe: "Low spoiler risk",
   shortsSpoilerWarn: "Spoiler risk",
   shortsSpoilerBlocked: "Finale spoiler (guarded)",
   shortsSpoilerCat_ending_zone: "ending zone",

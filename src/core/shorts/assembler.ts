@@ -196,7 +196,7 @@ export function assembleShortsTrailer(opts: AssembleShortsTrailerOptions): Short
 
   // Graceful fallback only for tiny 2–3 line test scripts where almost every line is near the end:
   // still strictly exclude "blocked" spoilers, allowing "warning" only if safePool is empty.
-  if (safePool.length === 0) {
+  if (safePool.length === 0 && opts.analysis.lines.filter(l => l.included).length <= 3) {
     safePool = allCandidates.filter(
       (c) =>
         c.spoilerRisk !== "blocked" &&
