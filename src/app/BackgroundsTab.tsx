@@ -235,7 +235,9 @@ function LocationBackgroundCard(props: {
   );
 }
 
-export function BackgroundsTab(props: { dir: string; format: VideoFormat }) {
+export function BackgroundsTab(props: { dir: string; format: VideoFormat;
+  pendingArt: Record<string, string>; onPending: (key: string, prompt: string | null) => void;
+}) {
   const { repo, platform, t, err, confirm } = useApp();
   const { dir, format } = props;
 
@@ -246,6 +248,7 @@ export function BackgroundsTab(props: { dir: string; format: VideoFormat }) {
   const [busyLocId, setBusyLocId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ locationName: string; asset: BackgroundAsset } | null>(null);
+  const artKey = (loc: AnalysisLocation) => JSON.stringify([dir, format, loc.id, loc.name, loc.description]);
   const [nanoBananaLoc, setNanoBananaLoc] = useState<AnalysisLocation | null>(null);
 
   const checkActiveFiles = useCallback(
@@ -354,6 +357,7 @@ export function BackgroundsTab(props: { dir: string; format: VideoFormat }) {
       const existsMap = await checkActiveFiles(res.manifest);
       setManifest(res.manifest);
       setFileExistsMap(existsMap);
+      props.onPending(artKey(loc), null);
     } finally {
       setBusyLocId(null);
     }
@@ -417,9 +421,12 @@ export function BackgroundsTab(props: { dir: string; format: VideoFormat }) {
     return <p className="muted">{t("bgNoLocations")}</p>;
   }
 
-  const readyCount = analysis.locations.filter((l) => statuses[l.id] === "ready").length;
-  const mismatchCount = analysis.locations.filter((l) => statuses[l.id] === "format_mismatch").length;
-  const missingCount = analysis.locations.length - readyCount - mismatchCount;
+  const used = analysis.locations.filter(l => scenesByLocation.has(l.id));
+  const readyCount = used.filter(l => statuses[l.id] === "ready").length;
+  const mismatchCount = used.filter(l => statuses[l.id] === "format_mismatch").length;
+  const missingCount = used.length - readyCount - mismatchCount;
+  const pending = analysis.locations.filter(l => props.pendingArt[artKey(l)] !== undefined);
+  const next = used.find(l => statuses[l.id] === "missing" && !pending.includes(l));
 
   return (
     <div data-testid="backgrounds-tab">
@@ -438,6 +445,18 @@ export function BackgroundsTab(props: { dir: string; format: VideoFormat }) {
           </div>
           <span className="badge muted">{t("bgProjectFormatBadge", { format })}</span>
         </div>
+        <div className="row wrap">
+          <strong>{t("bgUsed", { count: used.length, scenes: [...scenesByLocation.values()].flat().length })}</strong>
+          {next && <button className="btn" disabled={!!busyLocId} onClick={() => setNanoBananaLoc(next)}>
+            {t("bgNext", { name: next.name })}
+          </button>}
+        </div>
+        {pending.map(loc => <div key={loc.id} className="row wrap">
+          <button className="btn primary" disabled={!!busyLocId} onClick={() => setNanoBananaLoc(loc)}>
+            {t("bgResume", { name: loc.name })}
+          </button>
+          <button className="btn" onClick={() => props.onPending(artKey(loc), null)}>{t("bgDismiss")}</button>
+        </div>)}
       </div>
 
       {errorMsg && (
@@ -478,6 +497,8 @@ export function BackgroundsTab(props: { dir: string; format: VideoFormat }) {
       {nanoBananaLoc && (
         <NanoBananaModal
           location={nanoBananaLoc}
+          initialPrompt={props.pendingArt[artKey(nanoBananaLoc)]}
+          onOpened={prompt => props.onPending(artKey(nanoBananaLoc), prompt)}
           format={format}
           hasExistingBackground={Boolean(
             manifest?.locations[nanoBananaLoc.id]?.active && fileExistsMap[nanoBananaLoc.id],

@@ -93,13 +93,15 @@ export function NanoBananaModal(props: {
   location: AnalysisLocation;
   format: VideoFormat;
   hasExistingBackground: boolean;
+  initialPrompt?: string;
+  onOpened: (prompt: string) => void;
   onImport: (opts: { file: PickedFile; prompt: string }) => Promise<void>;
   onClose: () => void;
 }) {
   const { platform, t, err, confirm } = useApp();
   const { location, format, hasExistingBackground, onImport, onClose } = props;
 
-  const [prompt, setPrompt] = useState(() => buildBackgroundPrompt(location, format));
+  const [prompt, setPrompt] = useState(() => props.initialPrompt ?? buildBackgroundPrompt(location, format));
   const [sessionStartedAt, setSessionStartedAt] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -111,6 +113,7 @@ export function NanoBananaModal(props: {
     (file: PickedFile) => {
       setErrorMsg(null);
       try {
+        setCandidate(null);
         const inspected = inspectCandidateImage(file, format);
         setCandidate(inspected);
       } catch (e) {
@@ -196,7 +199,8 @@ export function NanoBananaModal(props: {
       if (!platform.openExternalUrl) {
         throw new Error("External browser opener is unavailable");
       }
-      await platform.openExternalUrl(primaryUrl);
+      await platform.openExternalUrl(primaryUrl, "Microsoft Edge");
+      props.onOpened(prompt);
       setStatusMsg(
         copied
           ? t("nbOpenedWithCopy", { time: startedClock, format })
@@ -206,12 +210,13 @@ export function NanoBananaModal(props: {
       // Fallback to AI Studio root URL if the parameterized URL fails to open.
       try {
         if (platform.openExternalUrl) {
-          await platform.openExternalUrl(AI_STUDIO_FALLBACK_URL);
+          await platform.openExternalUrl(AI_STUDIO_FALLBACK_URL, "Microsoft Edge");
+          props.onOpened(prompt);
           setStatusMsg(t("nbOpenedFallback", { time: startedClock, format }));
           return;
         }
-      } catch (fallbackErr) {
-        setErrorMsg(err(fallbackErr));
+      } catch {
+        setErrorMsg(t("nbOpenFailed"));
         return;
       }
       setErrorMsg(t("nbOpenFailed"));
@@ -222,7 +227,8 @@ export function NanoBananaModal(props: {
     setErrorMsg(null);
     try {
       if (!platform.openExternalUrl) throw new Error("External browser opener is unavailable");
-      await platform.openExternalUrl(AI_STUDIO_FALLBACK_URL);
+      await platform.openExternalUrl(AI_STUDIO_FALLBACK_URL, "Microsoft Edge");
+      props.onOpened(prompt);
     } catch (e) {
       setErrorMsg(err(e));
     }

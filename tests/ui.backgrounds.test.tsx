@@ -180,6 +180,39 @@ describe("UI: Backgrounds tab", () => {
     revokeSpy.mockRestore();
   });
 
+  it("resumes the exact location across tabs without launching Edge twice or counting unused locations", async () => {
+    const user = userEvent.setup();
+    const p = fakePlatform(tempRoot());
+    const { repo, proj } = await seedProjectWithLocations(p);
+    const a = (await repo.loadAnalysis(proj.dir))!;
+    a.lines[1]!.locationId = a.lines[0]!.locationId;
+    a.lines[1]!.sceneBreak = true;
+    await repo.saveAnalysis(proj.dir, a);
+    const open = vi.spyOn(p, "openExternalUrl");
+    mount(p, "ru");
+    await user.click(await screen.findByRole("button", { name: "ФоныТест" }));
+    await user.click(await screen.findByRole("tab", { name: "Фоны" }));
+    await user.click(await screen.findByText("Следующий фон · Кинотеатр"));
+    const modal = within(await screen.findByTestId("nano-banana-modal"));
+    fireEvent.change(modal.getByLabelText(/Промпт для Nano Banana/), { target: { value: "Cinema at night" } });
+    await user.click(modal.getByText("Скопировать промпт и открыть AI Studio"));
+    expect(open).toHaveBeenCalledWith(expect.stringContaining("aistudio.google.com"), "Microsoft Edge");
+    await user.click(modal.getByText("Закрыть"));
+    await user.click(screen.getByRole("tab", { name: "Сценарий" }));
+    await user.click(screen.getByRole("tab", { name: "Фоны" }));
+    await screen.findByText("Локаций в монтаже: 1 · сцен: 2");
+    expect(screen.queryByText(/Следующий фон/)).toBeNull();
+    await user.click(screen.getByText("Продолжить импорт · Кинотеатр"));
+    expect(screen.getByDisplayValue("Cinema at night")).toBeTruthy();
+    expect(open).toHaveBeenCalledTimes(1);
+    p.queue.push([{ name: "night.jpg", bytes: makeJpeg(1920, 1080) }]);
+    await user.click(screen.getByText("Выбрать файл"));
+    expect(await repo.loadBackgroundManifest(proj.dir)).toBeNull();
+    await user.click(await screen.findByText("Импортировать фон"));
+    await waitFor(() => expect(screen.queryByText(/Продолжить импорт/)).toBeNull());
+    expect((await repo.loadBackgroundManifest(proj.dir))?.locations[a.lines[0]!.locationId]?.active?.prompt).toBe("Cinema at night");
+  });
+
   it("Nano Banana 3 assistant: copies prompt, opens AI Studio with fallback, imports via file/paste/drop, checks ratio, confirms replacement, keeps history, and leaves script/analysis/WAV untouched", async () => {
     const user = userEvent.setup();
     const p = fakePlatform(tempRoot());

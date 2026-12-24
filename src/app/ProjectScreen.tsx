@@ -113,6 +113,7 @@ export function ProjectScreen(props: {
   const [resumeNeedsKey, setResumeNeedsKey] = useState(false);
   const [analysisRev, setAnalysisRev] = useState(0);
   const [audioProgress, setAudioProgress] = useState<{ done: number; total: number } | null>(null);
+  const [pendingArt, setPendingArt] = useState<Record<string, string>>({});
   const [audioBusy, setAudioBusy] = useState(false);
 
   const pending = useRef<string | null>(null);
@@ -485,7 +486,13 @@ export function ProjectScreen(props: {
       <div hidden={tab !== "youtube"}>
         <YouTubeTab key={dir} dir={dir} data={data} script={text} bible={bibleState?.bible} active={tab === "youtube"} />
       </div>
-      {tab === "backgrounds" && <BackgroundsTab key={analysisRev} dir={dir} format={data.format} />}
+      {tab === "backgrounds" && <BackgroundsTab key={analysisRev} dir={dir} format={data.format}
+        pendingArt={pendingArt} onPending={(key, prompt) => setPendingArt(prev => {
+          const next = { ...prev };
+          if (prompt === null) delete next[key];
+          else next[key] = prompt;
+          return next;
+        })} />}
 
       {(tab === "audio" || audioBusy) && (
         <div hidden={tab !== "audio"} style={tab === "audio" ? undefined : { display: "none" }}>
