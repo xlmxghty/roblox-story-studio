@@ -195,7 +195,13 @@ export function validateBatchResponse(raw: string, opts?: ValidateSceneIndexOpti
     ? parsed.stateUpdate.filter(isStr).map((s) => s.trim()).filter(Boolean)
     : [];
 
-  return { lines, stateUpdate };
+  return {
+    lines,
+    stateUpdate,
+    hasSceneIndices: idxCheck.hasAnyProvided,
+    coveredSceneIndices: idxCheck.coveredSceneIndices,
+    missingSceneIndices: idxCheck.missingSceneIndices,
+  };
 }
 
 async function callWithRetry<T>(
@@ -408,8 +414,18 @@ export async function generateStoryScript(opts: GenerateScriptOptions): Promise<
         startNewScene: builder.lines.length > 0,
         batchScenes,
       });
-      for (const s of batchScenes) completed.add(s.index);
       for (const note of result.stateUpdate) rollingSummary.push(note);
+
+      if (result.hasSceneIndices && result.missingSceneIndices && result.missingSceneIndices.length > 0) {
+        for (const sIdx of result.coveredSceneIndices ?? []) {
+          completed.add(sIdx);
+        }
+        throw new InvalidAiResponse([
+          `Incomplete planned scene coverage after ${MAX_ATTEMPTS} attempts: missing sceneIndex [${result.missingSceneIndices.join(",")}]`,
+        ]);
+      }
+
+      for (const s of batchScenes) completed.add(s.index);
 
       const isFinal = bIdx === batches.length - 1;
       const snap = await buildSnapshot(isFinal ? "completed" : "in_progress");

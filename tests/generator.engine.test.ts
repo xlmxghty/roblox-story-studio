@@ -640,31 +640,40 @@ describe("generator engine", () => {
     expect(legacyCalls).toBe(1);
     expect(buildScenes(legacyRes.analysis)).toHaveLength(1);
 
-    // 2) Persistent malformed/out-of-range/regressive sceneIndex across all retries: degrades gracefully without crashing or splitting on fade
+    // 2) Persistent malformed/uncovered sceneIndex across all MAX_ATTEMPTS: does NOT lose dialogue or guess fade boundaries, and does NOT report completed
     let invalidCalls = 0;
+    let interruptedSnap: { analysis: { lines: unknown[] }; state: { status: string; completedScenes: number[] } } | null = null;
     const persistentInvalidJson = JSON.stringify({
       lines: [
         { sceneIndex: "bad", kind: "dialogue", speaker: "Alex", text: "Bad string index.", emotion: "neutral", intonation: "", action: "", location: "", transition: "cut" },
         { sceneIndex: 999, kind: "dialogue", speaker: "Mia", text: "Unknown index with fade.", emotion: "scared", intonation: "", action: "", location: "", transition: "fade" },
         { kind: "dialogue", speaker: "Alex", text: "Omitted index with fade.", emotion: "scared", intonation: "", action: "", location: "", transition: "fade" },
       ],
-      stateUpdate: ["Fallback completed."],
+      stateUpdate: ["Partial fallback."],
     });
-    const fallbackRes = await generateStoryScript({
-      bible,
-      scenesPerBatch: 2,
-      transport: {
-        async generate() {
-          invalidCalls++;
-          return persistentInvalidJson;
+    await expect(
+      generateStoryScript({
+        bible,
+        scenesPerBatch: 2,
+        onInterrupted: (snap) => {
+          interruptedSnap = snap;
         },
-      },
-    });
-    expect(invalidCalls).toBe(3); // retried before graceful fallback
-    expect(fallbackRes.state.status).toBe("completed");
-    expect(buildScenes(fallbackRes.analysis)).toHaveLength(1);
+        transport: {
+          async generate() {
+            invalidCalls++;
+            return persistentInvalidJson;
+          },
+        },
+      }),
+    ).rejects.toThrow(/Incomplete planned scene coverage/);
+    expect(invalidCalls).toBe(3); // strictly bounded by MAX_ATTEMPTS
+    expect(interruptedSnap).not.toBeNull();
+    expect(interruptedSnap!.state.status).toBe("failed");
+    expect(interruptedSnap!.state.completedScenes).toEqual([]);
+    expect(interruptedSnap!.analysis.lines).toHaveLength(3);
+    expect(buildScenes(interruptedSnap!.analysis as Parameters<typeof buildScenes>[0])).toHaveLength(1);
 
-    // 3) Regressive sceneIndex (1 -> 2 -> 1) across retries: keeps valid 1 -> 2 split, ignores regressive trailing 1 instead of creating a bogus 3rd scene
+    // 3) Regressive sceneIndex (1 -> 2 -> 1) where both planned scenes ARE covered: keeps valid 1 -> 2 split, ignores regressive trailing 1
     const regressiveJson = JSON.stringify({
       lines: [
         { sceneIndex: 1, kind: "dialogue", speaker: "Alex", text: "Scene 1 line.", emotion: "neutral", intonation: "", action: "", location: "Room 404", transition: "cut" },
@@ -679,5 +688,130 @@ describe("generator engine", () => {
       transport: { async generate() { return regressiveJson; } },
     });
     expect(buildScenes(regressiveRes.analysis).map((s) => s.lineIds.length)).toEqual([1, 2]);
+  });
+
+  it("enforces planned scene coverage on partial indexed batches ([1,1] or [2,2] for [1,2]) without losing dialogue, and prioritizes valid sceneIndex over conflicting location", async () => {
+    const planJson = JSON.stringify({
+      title: "Room 404",
+      synopsis: "Two planned scenes in different locations.",
+      characters: [
+        { name: "Alex", aliases: [], role: "lead", voiceNote: "" },
+        { name: "Mia", aliases: [], role: "co-lead", voiceNote: "" },
+      ],
+      locations: [
+        { name: "Room 404", description: "Dim locked room" },
+        { name: "Hallway", description: "Long dark corridor" },
+      ],
+      scenes: [
+        { index: 1, title: "Part 1", location: "Room 404", participants: ["Alex", "Mia"], summary: "In room", transition: "cut" },
+        { index: 2, title: "Part 2", location: "Hallway", participants: ["Alex", "Mia"], summary: "In hallway", transition: "fade" },
+      ],
+    });
+
+    const bible = await generateStoryPlan({
+      params: { ...SAMPLE_PARAMS_RU, language: "en", characterCount: 2 },
+      transport: { async generate() { return planJson; } },
+    });
+
+    // A) All lines tagged sceneIndex=1 when [1,2] expected: retries MAX_ATTEMPTS (3), preserves Scene 1 dialogue, marks ONLY [1] completed, rejects
+    const onlyScene1Json = JSON.stringify({
+      lines: [
+        { sceneIndex: 1, kind: "dialogue", speaker: "Alex", text: "Still in scene 1.", emotion: "neutral", intonation: "", action: "", location: "Room 404", transition: "cut" },
+        { sceneIndex: 1, kind: "dialogue", speaker: "Mia", text: "Second line of scene 1 with fade.", emotion: "scared", intonation: "", action: "", location: "Room 404", transition: "fade" },
+      ],
+      stateUpdate: ["Only scene 1 written."],
+    });
+    let calls1 = 0;
+    let snap1: Awaited<ReturnType<typeof generateStoryScript>> | null = null;
+    await expect(
+      generateStoryScript({
+        bible,
+        scenesPerBatch: 2,
+        onInterrupted: (s) => {
+          snap1 = { analysis: s.analysis, scriptText: s.scriptText, state: s.state };
+        },
+        transport: {
+          async generate() {
+            calls1++;
+            return onlyScene1Json;
+          },
+        },
+      }),
+    ).rejects.toThrow(/missing sceneIndex \[2\]/);
+    expect(calls1).toBe(3);
+    expect(snap1!.state.status).toBe("failed");
+    expect(snap1!.state.completedScenes).toEqual([1]); // NOT [1, 2]!
+    expect(snap1!.analysis.lines).toHaveLength(2);
+    expect(buildScenes(snap1!.analysis)).toHaveLength(1); // no boundary guessed from fade
+
+    // Resuming from snap1 requests ONLY remaining Scene 2, and prioritizes sceneIndex=2 ("Hallway") over conflicting known location "Room 404"!
+    const scene2WithConflictingLocJson = JSON.stringify({
+      lines: [
+        { sceneIndex: 2, kind: "dialogue", speaker: "Alex", text: "We reached the hallway!", emotion: "excited", intonation: "", action: "", location: "Room 404", transition: "fade" },
+      ],
+      stateUpdate: ["Entered hallway."],
+    });
+    const resumed = await generateStoryScript({
+      bible,
+      scenesPerBatch: 2,
+      resumeFrom: { analysis: snap1!.analysis, state: snap1!.state },
+      transport: { async generate() { return scene2WithConflictingLocJson; } },
+    });
+    expect(resumed.state.status).toBe("completed");
+    expect(resumed.state.completedScenes).toEqual([1, 2]);
+    const locNameById = new Map(resumed.analysis.locations.map((l) => [l.id, l.name]));
+    expect(buildScenes(resumed.analysis).map((s) => ({ loc: locNameById.get(s.locationId), len: s.lineIds.length, transition: s.transition }))).toEqual([
+      { loc: "Room 404", len: 2, transition: "cut" },
+      { loc: "Hallway", len: 1, transition: "fade" },
+    ]);
+
+    // B) Single multi-scene batch where sceneIndex=2 carries conflicting known location "Room 404" from Scene 1: planned "Hallway" wins
+    const singleBatchConflictJson = JSON.stringify({
+      lines: [
+        { sceneIndex: 1, kind: "dialogue", speaker: "Alex", text: "Door is open.", emotion: "surprised", intonation: "", action: "", location: "Room 404", transition: "cut" },
+        { sceneIndex: 2, kind: "dialogue", speaker: "Mia", text: "Out in the corridor now.", emotion: "excited", intonation: "", action: "", location: "Room 404", transition: "fade" },
+      ],
+      stateUpdate: ["Left Room 404."],
+    });
+    const conflictRes = await generateStoryScript({
+      bible,
+      scenesPerBatch: 2,
+      transport: { async generate() { return singleBatchConflictJson; } },
+    });
+    const conflictLocNames = new Map(conflictRes.analysis.locations.map((l) => [l.id, l.name]));
+    expect(buildScenes(conflictRes.analysis).map((s) => conflictLocNames.get(s.locationId))).toEqual(["Room 404", "Hallway"]);
+    const reparsedConflict = analyzeLocal({ text: conflictRes.scriptText, language: "en", scriptSha256: "x", projectCharacters: [] });
+    expect(buildScenes(reparsedConflict).map((s) => reparsedConflict.locations.find((l) => l.id === s.locationId)?.name)).toEqual(["Room 404", "Hallway"]);
+
+    // C) All lines tagged sceneIndex=2 when [1,2] expected: retries MAX_ATTEMPTS (3), preserves dialogue, marks ONLY [2] completed, rejects
+    const onlyScene2Json = JSON.stringify({
+      lines: [
+        { sceneIndex: 2, kind: "dialogue", speaker: "Mia", text: "Skipped straight to scene 2.", emotion: "surprised", intonation: "", action: "", location: "Room 404", transition: "fade" },
+      ],
+      stateUpdate: ["Only scene 2."],
+    });
+    let calls2 = 0;
+    const captured2: { status?: string; completedScenes?: number[]; lineCount: number } = { lineCount: 0 };
+    await expect(
+      generateStoryScript({
+        bible,
+        scenesPerBatch: 2,
+        onInterrupted: (s) => {
+          captured2.status = s.state.status;
+          captured2.completedScenes = s.state.completedScenes;
+          captured2.lineCount = s.analysis.lines.length;
+        },
+        transport: {
+          async generate() {
+            calls2++;
+            return onlyScene2Json;
+          },
+        },
+      }),
+    ).rejects.toThrow(/missing sceneIndex \[1\]/);
+    expect(calls2).toBe(3);
+    expect(captured2.status).toBe("failed");
+    expect(captured2.completedScenes).toEqual([2]);
+    expect(captured2.lineCount).toBe(1);
   });
 });

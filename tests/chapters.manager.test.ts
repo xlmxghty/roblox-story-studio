@@ -529,11 +529,11 @@ describe("V4.2, V4.3 & V4.4 — 20m/40m Long Story Engine, Story Bible & Chapter
         async generate() {
           calls++;
           if (calls === 1) {
-            // Chapter 1 (scenes 1="Старое депо", 2="Зал реактора") with empty location on scene 2
+            // Chapter 1 (scenes 1="Старое депо", 2="Зал реактора") with conflicting known location "Старое депо" on sceneIndex=2
             return JSON.stringify({
               lines: [
                 { sceneIndex: 1, kind: "dialogue", speaker: "Арина", text: "Глава 1 сцена 1 в депо.", emotion: "excited", intonation: "", action: "", location: "", transition: "cut" },
-                { sceneIndex: 2, kind: "dialogue", speaker: "Денис", text: "Глава 1 сцена 2 в реакторе без location.", emotion: "scared", intonation: "", action: "", location: "", transition: "fade" },
+                { sceneIndex: 2, kind: "dialogue", speaker: "Денис", text: "Глава 1 сцена 2 в реакторе вопреки старому location.", emotion: "scared", intonation: "", action: "", location: "Старое депо", transition: "fade" },
               ],
               memoryUpdate: { chapterSummary: "Гл 1", newEvents: [], newlyResolvedThreads: [], newOpenThreads: [], knowledgeUpdates: [], relationshipUpdates: [], itemUpdates: [], nextGoals: [] },
             });
@@ -564,5 +564,34 @@ describe("V4.2, V4.3 & V4.4 — 20m/40m Long Story Engine, Story Bible & Chapter
 
     const reparsed = analyzeLocal({ text: res.scriptText, language: "ru", scriptSha256: "x", projectCharacters: [] });
     expect(buildScenes(reparsed).length).toBe(buildScenes(res.analysis).length);
+
+    // Incomplete chapter coverage (only sceneIndex=1 when [1,2] expected): bounded MAX_ATTEMPTS=3, preserves dialogue, never marks chapter completed
+    let incompleteCalls = 0;
+    let interruptedChapterSnap: Awaited<ReturnType<typeof runChapterProduction>> | null = null;
+    await expect(
+      runChapterProduction({
+        bible: plan,
+        chapterManifest: createInitialChapterManifest(plan, () => "2026-12-14T10:00:00Z"),
+        onInterrupted: (snap) => {
+          interruptedChapterSnap = snap;
+        },
+        transport: {
+          async generate() {
+            incompleteCalls++;
+            return JSON.stringify({
+              lines: [
+                { sceneIndex: 1, kind: "dialogue", speaker: "Арина", text: "Только первая сцена главы.", emotion: "excited", intonation: "", action: "", location: "Старое депо", transition: "cut" },
+              ],
+              memoryUpdate: { chapterSummary: "Неполная", newEvents: [], newlyResolvedThreads: [], newOpenThreads: [], knowledgeUpdates: [], relationshipUpdates: [], itemUpdates: [], nextGoals: [] },
+            });
+          },
+        },
+      }),
+    ).rejects.toThrow(/missing sceneIndex \[2\]/);
+    expect(incompleteCalls).toBe(3);
+    expect(interruptedChapterSnap!.chapterManifest.chapters[0]!.status).toBe("failed");
+    expect(interruptedChapterSnap!.bibleState.status).toBe("failed");
+    expect(interruptedChapterSnap!.bibleState.completedScenes).toEqual([1]);
+    expect(interruptedChapterSnap!.analysis.lines).toHaveLength(1);
   });
 });

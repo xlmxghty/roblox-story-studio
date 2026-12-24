@@ -148,4 +148,10 @@ export interface RawGeneratedLine {
 export interface RawGeneratedSceneBatch {
   lines: RawGeneratedLine[];
   stateUpdate: string[];
+  /** True when at least one line in the response provided `sceneIndex` (non-legacy indexed response). */
+  hasSceneIndices?: boolean;
+  /** Valid planned scene indices covered by the response. */
+  coveredSceneIndices?: number[];
+  /** Expected planned scene indices missing from an indexed response. */
+  missingSceneIndices?: number[];
 }

@@ -993,6 +993,9 @@ export function validateChapterScriptResponse(
 ): {
   lines: RawGeneratedLine[];
   memoryUpdate: ChapterMemoryDelta;
+  hasSceneIndices: boolean;
+  coveredSceneIndices: number[];
+  missingSceneIndices: number[];
 } {
   let parsed: unknown;
   try {
@@ -1068,7 +1071,13 @@ export function validateChapterScriptResponse(
     nextGoals: strArr(mu.nextGoals),
   };
 
-  return { lines, memoryUpdate };
+  return {
+    lines,
+    memoryUpdate,
+    hasSceneIndices: idxCheck.hasAnyProvided,
+    coveredSceneIndices: idxCheck.coveredSceneIndices,
+    missingSceneIndices: idxCheck.missingSceneIndices,
+  };
 }
 
 /**
@@ -1163,6 +1172,7 @@ async function buildSyncedLongStorySnapshot(opts: {
   chapterManifest: ChapterManifest;
   model: string;
   bibleStatus: StoryBibleState["status"];
+  extraCompletedSceneIndices?: readonly number[];
   lastError?: string;
   ts: string;
 }): Promise<{
@@ -1171,7 +1181,16 @@ async function buildSyncedLongStorySnapshot(opts: {
   bibleState: StoryBibleState;
   chapterManifest: ChapterManifest;
 }> {
-  const { bible, existingAnalysis, existingBibleState, chapterLinesByIndex, chapterManifest, model, ts } = opts;
+  const {
+    bible,
+    existingAnalysis,
+    existingBibleState,
+    chapterLinesByIndex,
+    chapterManifest,
+    model,
+    extraCompletedSceneIndices,
+    ts,
+  } = opts;
 
   const builder = existingAnalysis ? createBuilderFromAnalysis(existingAnalysis, bible) : createBuilderFromBible(bible);
   // Assemble `builder.lines` in strict chapter order 1..N while keeping EVERY untouched chapter's `AnalysisLine`
@@ -1199,6 +1218,11 @@ async function buildSyncedLongStorySnapshot(opts: {
       for (const sIdx of ch.sceneIndices) {
         if (!completedScenes.includes(sIdx)) completedScenes.push(sIdx);
       }
+    }
+  }
+  if (extraCompletedSceneIndices) {
+    for (const sIdx of extraCompletedSceneIndices) {
+      if (!completedScenes.includes(sIdx)) completedScenes.push(sIdx);
     }
   }
   completedScenes.sort((a, b) => a - b);
@@ -1368,6 +1392,7 @@ export async function runChapterProduction(
 
     const chapterScenes = bible.scenes.filter((s) => chapter.sceneIndices.includes(s.index));
     const chapterSceneIndices = chapterScenes.map((s) => s.index);
+    let partialCoveredIndices: number[] | undefined;
 
     try {
       const generated = await callWithRetry(
@@ -1401,7 +1426,6 @@ export async function runChapterProduction(
       });
 
       chapterLinesMap.set(chapter.index, newChapterLines);
-      const memoryAfter = applyChapterMemoryUpdate(memoryBefore, chapter, generated.memoryUpdate);
       const wordCount = countLinesWords(newChapterLines);
       const estimatedSpeechSec =
         Math.round(
@@ -1409,6 +1433,29 @@ export async function runChapterProduction(
             .filter((l) => l.included)
             .reduce((sum, l) => sum + estimateDurationSec(l.text, bible.params.language), 0) * 10,
         ) / 10;
+
+      if (generated.hasSceneIndices && generated.missingSceneIndices.length > 0) {
+        partialCoveredIndices = generated.coveredSceneIndices;
+        currentAnalysis = tempBuilder.build({ method: "gemini-generated", model, scriptSha256: "", now: now() });
+        manifest = {
+          ...manifest,
+          chapters: manifest.chapters.map((c, idx) =>
+            idx === i
+              ? {
+                  ...c,
+                  lineIds: newChapterLines.map((l) => l.id),
+                  wordCount,
+                  estimatedSpeechSec,
+                }
+              : c,
+          ),
+        };
+        throw new InvalidAiResponse([
+          `Incomplete chapter scene coverage after ${MAX_ATTEMPTS} attempts: missing sceneIndex [${generated.missingSceneIndices.join(",")}]`,
+        ]);
+      }
+
+      const memoryAfter = applyChapterMemoryUpdate(memoryBefore, chapter, generated.memoryUpdate);
 
       const ts = now();
       const updatedChapters = manifest.chapters.map((c, idx) =>
@@ -1476,6 +1523,7 @@ export async function runChapterProduction(
         chapterManifest: manifest,
         model,
         bibleStatus: isCancel ? "cancelled" : "failed",
+        extraCompletedSceneIndices: partialCoveredIndices,
         lastError: isCancel ? undefined : errMsg,
         ts,
       });
@@ -1631,6 +1679,12 @@ export async function regenerateSingleChapter(
         strictSceneIndex: attempt < maxAttempts,
       }),
   );
+
+  if (generated.hasSceneIndices && generated.missingSceneIndices.length > 0) {
+    throw new InvalidAiResponse([
+      `Incomplete chapter scene coverage after ${MAX_ATTEMPTS} attempts: missing sceneIndex [${generated.missingSceneIndices.join(",")}]`,
+    ]);
+  }
 
   const dedupedRaw = filterRepeatedDialogueLines(generated.lines, otherTextsNormalized);
   const priorChapterLines: AnalysisLine[] = [];

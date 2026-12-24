@@ -72,13 +72,27 @@ export interface ValidateSceneIndexOptions {
   strictSceneIndex?: boolean;
 }
 
+export interface ResolvedSceneIndicesResult {
+  hasAnyProvided: boolean;
+  sceneIndices: (number | undefined)[];
+  coveredSceneIndices: number[];
+  missingSceneIndices: number[];
+  problems: string[];
+}
+
 export function resolveRawLineSceneIndices(
   rawIndices: readonly unknown[],
   opts?: ValidateSceneIndexOptions,
-): { sceneIndices: (number | undefined)[]; problems: string[] } {
+): ResolvedSceneIndicesResult {
   const hasAnyProvided = rawIndices.some((v) => v !== undefined && v !== null);
   if (!hasAnyProvided) {
-    return { sceneIndices: rawIndices.map(() => undefined), problems: [] };
+    return {
+      hasAnyProvided: false,
+      sceneIndices: rawIndices.map(() => undefined),
+      coveredSceneIndices: [],
+      missingSceneIndices: [],
+      problems: [],
+    };
   }
 
   const expected = opts?.expectedSceneIndices;
@@ -131,7 +145,25 @@ export function resolveRawLineSceneIndices(
     }
   }
 
-  return { sceneIndices, problems };
+  const coveredSet = new Set(sceneIndices.filter((x): x is number => x !== undefined));
+  const coveredSceneIndices =
+    expected && expected.length > 0 ? expected.filter((idx) => coveredSet.has(idx)) : [...coveredSet];
+  const missingSceneIndices =
+    expected && expected.length > 0 ? expected.filter((idx) => !coveredSet.has(idx)) : [];
+
+  if (missingSceneIndices.length > 0 && opts?.strictSceneIndex) {
+    problems.push(
+      `Incomplete planned scene coverage: missing sceneIndex [${missingSceneIndices.join(",")}] (expected [${expected!.join(",")}])`,
+    );
+  }
+
+  return {
+    hasAnyProvided: true,
+    sceneIndices,
+    coveredSceneIndices,
+    missingSceneIndices,
+    problems,
+  };
 }
 
 /**
@@ -208,8 +240,11 @@ export function appendGeneratedLines(
       }
     }
 
-    const effectiveFallbackLocation = activePlannedLocationName ?? opts.fallbackLocationName;
-    const loc = findLocation(raw.location, effectiveFallbackLocation);
+    // Validated planned sceneIndex takes priority over a conflicting line location (e.g. copied from an earlier scene),
+    // while pure legacy responses without sceneIndex and rewrite/continue paths continue to respect raw.location.
+    const loc = activePlannedLocationName
+      ? findLocation(activePlannedLocationName, raw.location || opts.fallbackLocationName)
+      : findLocation(raw.location, opts.fallbackLocationName);
     const prevLine = builder.lines[builder.lines.length - 1];
     let lastIncludedLocId: string | null = null;
     for (let i = builder.lines.length - 1; i >= 0; i--) {
