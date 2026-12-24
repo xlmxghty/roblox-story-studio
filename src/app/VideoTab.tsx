@@ -1,3 +1,4 @@
+import { movieInputs, recordMovie } from "../core/video/movieStamp";
 import { defaultMoviePath } from "../core/projectCheck";
 import { openingMotion, pushInsByLine } from "../core/video/motion";
 import { reactionsByLine } from "../core/video/reactions";
@@ -546,6 +547,12 @@ export function VideoTab(props: {
         signal: ctrl.signal,
         onProgress: (p) => setExportProgress(p),
       });
+      // A tracking failure must never invalidate a successful render.
+      try {
+        await recordMovie(platform.fs, dir, res.outputPath, await movieInputs(data, analysis, audioManifest, backgroundManifest));
+      } catch {
+        setErrorMsg(t("movieStampFailed"));
+      }
       setExportResult(res);
       const mb = Math.max(0.01, res.bytes / (1024 * 1024)).toFixed(2);
       setExportMsg({

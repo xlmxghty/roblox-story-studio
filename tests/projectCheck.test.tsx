@@ -55,6 +55,6 @@ it("checks only the current format, distinguishes invalid drafts and flags chang
   await writeText(p.fs, path, "invalid");
   await writeText(p.fs, defaultMoviePath(dir, data), "placeholder");
   const changed = await repo.saveScript(dir, "New script");
-  expect(await checkProject(repo, p.fs, dir, changed)).toMatchObject({ metadata: -1, movie: true, outdated: true });
+  expect(await checkProject(repo, p.fs, dir, changed)).toMatchObject({ metadata: -1, movie: true, outdated: true, exportInfo: { state: "unknown" } });
   expect(await p.fs.readBytes(path)).toHaveLength(7);
 });

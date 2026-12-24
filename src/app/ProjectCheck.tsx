@@ -49,11 +49,20 @@ export function ProjectCheck({ dir, data, hasText, navigate, running }: {
         l("Voice missing or changed lines", "Доозвучьте отсутствующие и изменённые");
       add("audio", action + " · " + r.ready + "/" + r.total +
         (r.stale ? l(" · outdated: ", " · устарело: ") + r.stale : ""), r.ready === r.total && !running);
-      add("video", r.movie ? l("Default MP4 found · check freshness", "MP4 в папке проекта · проверьте актуальность") :
-        l("Preview and export · default MP4 not found", "Предпросмотр и экспорт · штатный MP4 не найден"), r.movie);
       add("youtube", "YouTube " + data.format + " · " + (r.metadata < 0 ? l("Check draft file", "Проверьте файл черновика") :
         r.metadata + "/4"), r.metadata === 4);
     }
+  }
+  if (r && (r.movie || (hasText && !r.outdated && r.scenes))) {
+    const labels = {
+      missing: l("Preview and export · no tracked MP4 in renders", "Предпросмотр и экспорт · MP4 в renders не найден по сохранённому пути"),
+      changed: l("Project changed since export · review MP4", "После экспорта проект изменён · проверьте MP4"),
+      unknown: l("MP4 freshness unknown", "Актуальность MP4 неизвестна"),
+      unchanged: l("Saved inputs match export", "Сохранённые параметры совпадают с экспортом"),
+    };
+    const { state, file } = r.exportInfo;
+    const movie = { to: "video" as const, label: [labels[state], file].filter(Boolean).join(" · "), done: state === "unchanged" };
+    steps.splice(steps.at(-1)?.to === "youtube" ? steps.length - 1 : steps.length, 0, movie);
   }
   const next = steps.find(s => !s.done);
   return <div className="project-check">

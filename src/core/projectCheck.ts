@@ -1,3 +1,4 @@
+import { inspectMovie, movieInputs } from "./video/movieStamp";
 import { buildScenes } from "./analysis/scenes";
 import { inspectLineAudioStatus } from "./audio/cache";
 import { createDefaultAudioManifest } from "./audio/engine";
@@ -59,11 +60,12 @@ export async function checkProject(repo: ProjectRepository, fs: FileSystem, dir:
       metadata = fields.filter(k => draft[k].trim()).length;
     } catch { metadata = -1; }
   }
+  const exportInfo = await inspectMovie(fs, dir, defaultMoviePath(dir, data), await movieInputs(data, analysis, audio, backgrounds));
   return {
     scenes: scenes.length, outdated: !!analysis && analysis.basedOnScriptSha256 !== data.script.textSha256,
     locations: locations.size, missing, mismatch, unlinked, broken, actors: actors.length,
     voices: [...voices], unknown, ready, stale, total: lines.length, metadata,
     interrupted: queue?.status === "running" || queue?.status === "paused",
-    movie: await fs.exists(defaultMoviePath(dir, data)),
+    movie: exportInfo.state !== "missing", exportInfo,
   };
 }

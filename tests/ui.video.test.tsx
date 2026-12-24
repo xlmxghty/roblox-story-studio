@@ -9,6 +9,7 @@ import { createDefaultAudioManifest } from "../src/core/audio/engine";
 import { encodePcmToWav } from "../src/core/audio/wav";
 import { createDefaultBackgroundManifest, saveLocationBackground } from "../src/core/backgrounds/engine";
 import { join } from "../src/core/fs";
+import { checkProject } from "../src/core/projectCheck";
 import { ProjectRepository } from "../src/core/repository";
 import { nodeFs, tempRoot } from "./helpers/nodeFs";
 import { fakePlatform, type FakePlatform } from "./helpers/platform";
@@ -323,6 +324,13 @@ describe("UI: Video tab (Stage V1 + V2)", () => {
       expect(within(status).getByRole("button", { name: "Показать в Finder" })).toBeTruthy();
       expect(p.videoExportCalls[0]?.quality).toBe("high");
       expect(p.videoExportCalls[0]?.outputPath).toBe(customOut);
+
+      const savedData = (await repo.load(proj.dir)).data;
+      const check = () => checkProject(repo, p.fs, proj.dir, savedData);
+      expect((await check()).exportInfo).toEqual({ state: "unchanged", file: "final_youtube.mp4" });
+      audioMf.timing.interLinePauseSec += 1;
+      await repo.saveAudioManifest(proj.dir, audioMf);
+      expect((await check()).exportInfo.state).toBe("changed");
 
       // Re-export to same existing file -> asks overwrite confirmation!
       await user.click(within(panel).getByRole("button", { name: "Экспортировать MP4" }));

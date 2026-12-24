@@ -281,6 +281,7 @@ export const ru: Dict = {
   audioBatchTitle: "Общая генерация",
   audioSynthesizeAll: "Озвучить всё",
   audioSynthesizeMissing: "Доозвучить отсутствующие и изменённые",
+  movieStampFailed: "MP4 создан, но сохранить параметры для проверки актуальности не удалось.",
   openRunningQueue: "Управление очередью",
   audioProgress: "Обработано {done} из {total} реплик",
   audioSummary: "Готово: {ready} · Осталось: {remaining} · Устарело: {stale}",

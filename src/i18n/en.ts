@@ -279,6 +279,7 @@ export const en = {
   audioBatchTitle: "Audio generation",
   audioSynthesizeAll: "Voice all",
   audioSynthesizeMissing: "Voice missing & outdated",
+  movieStampFailed: "MP4 created, but the project input snapshot could not be saved.",
   openRunningQueue: "Manage queue",
   audioProgress: "Processed {done} of {total} lines",
   audioSummary: "Ready: {ready} · Remaining: {remaining} · Outdated: {stale}",
