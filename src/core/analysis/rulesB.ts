@@ -178,7 +178,7 @@ export function buildFromFormatB(text: string, lang: Lang, knownNames: string[] 
   for (const par of paragraphs(text)) {
     const marker = parseMarker(par);
     if (marker) {
-      b.setLocation(marker.name, marker.description);
+      b.setLocation(marker.name, marker.description, { explicitBreak: true });
       continue;
     }
     if (/^[—–]\s|^-\s/.test(par)) {

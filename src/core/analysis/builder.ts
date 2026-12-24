@@ -15,6 +15,7 @@ export class AnalysisBuilder {
   locations: AnalysisLocation[] = [];
   lines: AnalysisLine[] = [];
   private currentLocation: AnalysisLocation | null = null;
+  private pendingSceneBreak = false;
 
   constructor(private lang: Lang) {}
 
@@ -55,8 +56,11 @@ export class AnalysisBuilder {
     return loc;
   }
 
-  setLocation(name: string, description = ""): void {
+  setLocation(name: string, description = "", opts?: { explicitBreak?: boolean }): void {
     this.currentLocation = this.location(name, description);
+    if (opts?.explicitBreak && this.lines.length > 0) {
+      this.pendingSceneBreak = true;
+    }
   }
 
   /** Location for the next line; creates a neutral default if none was set yet. */
@@ -68,6 +72,8 @@ export class AnalysisBuilder {
   }
 
   line(p: Partial<AnalysisLine> & { text: string; kind: AnalysisLine["kind"]; origin: Origin }): AnalysisLine {
+    const breakFlag = p.sceneBreak ?? (this.pendingSceneBreak ? true : undefined);
+    this.pendingSceneBreak = false;
     const line: AnalysisLine = {
       id: newId("ln"),
       speakerId: null,
@@ -80,6 +86,7 @@ export class AnalysisBuilder {
       needsReview: false,
       reviewReason: null,
       ...p,
+      ...(breakFlag !== undefined ? { sceneBreak: breakFlag } : {}),
     };
     this.lines.push(line);
     return line;

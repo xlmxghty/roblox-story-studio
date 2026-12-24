@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 import { analyzeLocal, detectFormat } from "../src/core/analysis/local";
 import { buildScenes } from "../src/core/analysis/scenes";
 import type { Analysis } from "../src/core/analysis/types";
+import { analyzeTrailerCandidates } from "../src/core/shorts/analyzer";
+import type { ProjectData } from "../src/core/types";
+import { buildExportSegments } from "../src/core/video/exporter";
+import { generateSrt } from "../src/core/video/srt";
+import { buildVideoTimeline } from "../src/core/video/timeline";
 
 const base = { scriptSha256: "x", projectCharacters: [] as { id: string; name: string }[] };
 
@@ -135,5 +140,85 @@ describe("format B (literary text, local rules)", () => {
   it("location marker lines work in literary text too", () => {
     const a = analyzeLocal({ ...base, text: '[Сцена: Школа]\n«Привет», — сказал Алекс.', language: "ru", projectCharacters: [{ id: "1", name: "Алекс" }] });
     expect(a.locations.map((l) => l.name)).toEqual(["Школа"]);
+  });
+});
+
+describe("explicit scene boundaries in the same location", () => {
+  it("splits two explicit scenes in the same location, preserves transitions, and handles excluded lines", () => {
+    const text = [
+      "[Scene: Room 404 | dim locked room]",
+      "Alex: The door is locked.",
+      "Mia: Wait, listen.",
+      "[Scene: Room 404]",
+      "A cold draft sweeps across the floor.",
+      "Mia: Someone is outside!",
+      "Alex: Don't move.",
+      "[Scene: Hallway]",
+      "Alex: It's empty now.",
+    ].join("\n");
+
+    const a = analyzeLocal({ ...base, text, language: "en" });
+    expect(a.locations.map((l) => l.name)).toEqual(["Room 404", "Hallway"]);
+
+    // Set explicit transitions on the first included line of scene 2 ("fade") and scene 3 ("cut")
+    const includedLines = a.lines.filter((l) => l.included);
+    expect(includedLines).toHaveLength(5);
+    includedLines[2]!.transition = "fade";
+    includedLines[4]!.transition = "cut";
+
+    const scenes = buildScenes(a);
+    expect(scenes).toHaveLength(3);
+    expect(scenes.map((s) => ({ loc: s.locationId, len: s.lineIds.length, firstUse: s.firstUse, transition: s.transition }))).toEqual([
+      { loc: a.locations[0]!.id, len: 2, firstUse: true, transition: "cut" },
+      { loc: a.locations[0]!.id, len: 2, firstUse: false, transition: "fade" },
+      { loc: a.locations[1]!.id, len: 1, firstUse: true, transition: "cut" },
+    ]);
+
+    // Downstream timeline, export fade boundaries, SRT, and Shorts candidates
+    const project: ProjectData = {
+      schemaVersion: 1,
+      id: "proj-1",
+      name: "Room 404",
+      language: "en",
+      format: "16:9",
+      status: "draft",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+      characters: [],
+      script: { source: "paste", textSha256: "x", charCount: 20, updatedAt: "2026-01-01T00:00:00Z" },
+    };
+    const timeline = buildVideoTimeline({ project, analysis: a });
+    expect(timeline.scenes).toHaveLength(3);
+    expect(timeline.scenes[1]!.locationId).toBe(timeline.scenes[0]!.locationId);
+    expect(timeline.scenes[1]!.transition).toBe("fade");
+
+    const exported = buildExportSegments(timeline);
+    expect(exported.fadeBoundariesMs).toEqual([timeline.scenes[1]!.startMs]);
+
+    const srt = generateSrt(timeline);
+    expect(srt).toContain("Someone is outside!");
+
+    // Shorts analyzer must not merge across the explicit scene boundary
+    const candidates = analyzeTrailerCandidates({ analysis: a });
+    const crossesBoundary = candidates.some(
+      (c) => c.lineIds.includes(includedLines[1]!.id) && c.lineIds.includes(includedLines[2]!.id),
+    );
+    expect(crossesBoundary).toBe(false);
+  });
+
+  it("does not split normal lines or legacy projects without explicit sceneBreak even when transition changes from cut to fade", () => {
+    const lines = [
+      "[Location: Room 404]",
+      ...Array.from({ length: 11 }, (_, i) => `${i % 2 === 0 ? "Alex" : "Mia"}: Line ${i + 1}.`),
+    ].join("\n");
+    const a = analyzeLocal({ ...base, text: lines, language: "en" });
+    expect(a.lines).toHaveLength(11);
+    for (let i = 0; i < 11; i++) {
+      a.lines[i]!.transition = i < 5 ? "cut" : "fade";
+    }
+    const scenes = buildScenes(a);
+    expect(scenes).toHaveLength(1);
+    expect(scenes[0]!.lineIds).toHaveLength(11);
+    expect(scenes[0]!.transition).toBe("cut");
   });
 });

@@ -42,6 +42,8 @@ export interface AnalysisLine {
   locationId: string;
   /** Transition used when this line starts a new scene. */
   transition: Transition;
+  /** Explicit scene boundary (e.g. a repeated scene marker in the same location). */
+  sceneBreak?: boolean;
   /** Narration is not voiced unless the user includes it. */
   included: boolean;
   needsReview: boolean;

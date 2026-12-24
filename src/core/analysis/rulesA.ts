@@ -59,7 +59,7 @@ export function buildFromFormatA(text: string, lang: Lang, knownNames: string[] 
   const b = new AnalysisBuilder(lang);
   for (const p of parseLines(text, knownNames)) {
     if (p.kind === "marker") {
-      b.setLocation(p.marker!.name, p.marker!.description);
+      b.setLocation(p.marker!.name, p.marker!.description, { explicitBreak: true });
     } else if (p.kind === "dialogue") {
       const c = b.character(p.speaker!);
       const tag = p.tag ? emotionFromTag(p.tag) : { emotion: "neutral" as const, intonation: "" };

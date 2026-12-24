@@ -18,9 +18,11 @@ export function buildScenes(analysis: Analysis): Scene[] {
   const scenes: Scene[] = [];
   const seen = new Set<string>();
   let current: Scene | null = null;
+  let pendingBreak = false;
   for (const l of analysis.lines) {
+    if (l.sceneBreak) pendingBreak = true;
     if (!l.included) continue;
-    if (!current || current.locationId !== l.locationId) {
+    if (!current || current.locationId !== l.locationId || pendingBreak) {
       current = {
         index: scenes.length,
         locationId: l.locationId,
@@ -31,6 +33,7 @@ export function buildScenes(analysis: Analysis): Scene[] {
       };
       seen.add(l.locationId);
       scenes.push(current);
+      pendingBreak = false;
     }
     current.lineIds.push(l.id);
     current.durationSec += estimateDurationSec(l.text, analysis.language);
