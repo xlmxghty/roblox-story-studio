@@ -1,3 +1,4 @@
+import { inspectShort, movieInputs, recordShort, shortInputs } from "../core/video/movieStamp";
 import { openingMotion, pushInsByLine } from "../core/video/motion";
 import { reactionsByLine } from "../core/video/reactions";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -329,6 +330,30 @@ export function ShortsPanel(props: {
     ],
   );
 
+  const outPath = activePlan ? join(dir, "renders", `shorts_${slugify(data.name)}_${slugify(activePlan.angle)}_9x16.mp4`) : "";
+  const [freshness, setFreshness] = useState<Awaited<ReturnType<typeof inspectShort>>>("missing");
+  const [stampFailed, setStampFailed] = useState(false);
+  const digest = useMemo(() => {
+    if (!trailerTimeline || !outPath || mode === "factory") return null;
+    return movieInputs(data, analysis, audioManifest, backgroundManifest)
+      .then(source => shortInputs(source, trailerTimeline, subtitlePosition, quality)).catch(() => null);
+  }, [outPath, mode, data, analysis, audioManifest, backgroundManifest, trailerTimeline, subtitlePosition, quality]);
+  useEffect(() => {
+    let live = true;
+    setFreshness("missing");
+    if (digest && !exporting) {
+      digest.then(value => value ? inspectShort(platform.fs, outPath, value) : "unknown" as const)
+        .then(result => { if (live) setFreshness(result); })
+        .catch(() => { if (live) setFreshness("unknown"); });
+    }
+    return () => { live = false; };
+  }, [digest, outPath, exporting, platform]);
+  useEffect(() => {
+    setExportMsg(null);
+    setExportResult(null);
+    setStampFailed(false);
+  }, [activePlan, subtitlePosition, quality]);
+
   const clampedIdx =
     !trailerTimeline || trailerTimeline.lines.length === 0
       ? 0
@@ -482,7 +507,7 @@ export function ShortsPanel(props: {
     setExportMsg(null);
     setExportResult(null);
 
-    const outPath = join(dir, "renders", `shorts_${slugify(data.name)}_${slugify(activePlan.angle)}_9x16.mp4`);
+    setStampFailed(false);
     const exists = await platform.videoExport.pathExists(outPath).catch(() => false);
     if (exists) {
       const ok = await confirm(t("videoOverwriteConfirm", { path: outPath }));
@@ -513,6 +538,11 @@ export function ShortsPanel(props: {
         signal: ctrl.signal,
         onProgress: (p) => setExportProgress(p),
       });
+      try {
+        const snapshot = await digest;
+        if (snapshot && res.outputPath === outPath) await recordShort(platform.fs, outPath, snapshot);
+        else setStampFailed(true);
+      } catch { setStampFailed(true); }
       setExportResult(res);
       const mb = Math.max(0.01, res.bytes / (1024 * 1024)).toFixed(2);
       setExportMsg({
@@ -753,6 +783,12 @@ export function ShortsPanel(props: {
               </div>
             </div>
 
+            {!exporting && (stampFailed || freshness !== "missing") && (
+              <p className="small" data-testid="shorts-freshness">
+                {stampFailed || freshness === "unknown" ? t("shortUnknown") :
+                  freshness === "changed" ? t("shortChanged") : t("shortUnchanged")}
+              </p>
+            )}
             {!trailerTimeline.readyForExport && !exporting && (
               <p className="muted small" style={{ marginTop: 6, marginBottom: 0 }}>
                 {t("videoExportBlockedHint")}

@@ -338,6 +338,14 @@ describe("UI: Video tab (Stage V1 + V2)", () => {
       expect(within(overwriteDialog).getByText(/уже существует\. Перезаписать его\?/i)).toBeTruthy();
       await user.click(within(overwriteDialog).getByRole("button", { name: "Отмена" }));
       expect(p.videoExportCalls).toHaveLength(1);
+
+      await user.click(screen.getByRole("radio", { name: /Shorts Трейлер/ }));
+      const shorts = within(await screen.findByTestId("shorts-export-panel"));
+      await user.click(shorts.getByRole("button", { name: /Экспортировать Shorts MP4/ }));
+      expect((await shorts.findByTestId("shorts-freshness")).textContent).toContain("совпадают");
+      await user.click(shorts.getByRole("radio", { name: "Высокое" }));
+      await waitFor(() => expect(shorts.getByTestId("shorts-freshness").textContent).toContain("изменились"));
+      expect(p.videoExportCalls).toHaveLength(2);
     } finally {
       toBlobSpy.mockRestore();
       getCtxSpy.mockRestore();

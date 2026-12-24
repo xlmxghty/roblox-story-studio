@@ -46,3 +46,23 @@ export async function inspectMovie(fs: FileSystem, dir: string, fallback: string
   return await fs.exists(fallback) ? { file: basename(fallback), state: "unknown" } as const :
     { file: "", state: "missing" } as const;
 }
+
+// A Factory angle can be recut under the same filename. Compare the actual ordered
+// timeline, excluding volatile plan/clip IDs, along with the source project inputs.
+export async function shortInputs(source: string, timeline: import("./types").VideoTimeline,
+  subtitles: import("./types").SubtitlePosition, quality: import("./types").VideoExportQuality) {
+  return sha256Hex(JSON.stringify({ source, scenes: timeline.scenes, subtitles, quality }));
+}
+
+export async function recordShort(fs: FileSystem, path: string, digest: string) {
+  await writeBytesAtomic(fs, path + ".inputs-v1.json", new TextEncoder().encode(JSON.stringify({ digest })));
+}
+
+export async function inspectShort(fs: FileSystem, path: string, digest: string) {
+  if (!await fs.exists(path)) return "missing";
+  try {
+    const saved = JSON.parse(await readText(fs, path + ".inputs-v1.json"));
+    if (typeof saved.digest !== "string" || !/^[a-f0-9]{64}$/.test(saved.digest)) return "unknown";
+    return saved.digest === digest ? "unchanged" : "changed";
+  } catch { return "unknown"; }
+}
