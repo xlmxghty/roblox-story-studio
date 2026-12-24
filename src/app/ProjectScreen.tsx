@@ -111,6 +111,7 @@ export function ProjectScreen(props: {
   const [resumeError, setResumeError] = useState<string | null>(null);
   const [resumeNeedsKey, setResumeNeedsKey] = useState(false);
   const [analysisRev, setAnalysisRev] = useState(0);
+  const [audioProgress, setAudioProgress] = useState<{ done: number; total: number } | null>(null);
   const [audioBusy, setAudioBusy] = useState(false);
 
   const pending = useRef<string | null>(null);
@@ -409,6 +410,12 @@ export function ProjectScreen(props: {
       )}
       {message && <p className="error" role="alert">{message}</p>}
 
+      {audioBusy && tab !== "audio" && (
+        <div className="notice row between wrap" data-testid="live-tts">
+          <span role="status">{t("tabAudio")} · {audioProgress?.total ? t("audioProgress", audioProgress) : "…"}</span>
+          <button className="btn" onClick={() => setTab("audio")}>{t("openRunningQueue")}</button>
+        </div>
+      )}
       <nav className="tabs" role="tablist">
         <button role="tab" aria-selected={tab === "script"} className={tab === "script" ? "tab active" : "tab"} onClick={() => setTab("script")}>
           {t("tabScript")}
@@ -484,6 +491,7 @@ export function ProjectScreen(props: {
             voiceChapterRequest={voiceChapterReq}
             onVoiceChapterHandled={() => setVoiceChapterReq(null)}
             onOpenSettings={props.onOpenSettings}
+            onProgressChange={setAudioProgress}
             onBusyChange={setAudioBusy}
           />
         </div>

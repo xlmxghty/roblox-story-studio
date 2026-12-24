@@ -281,6 +281,7 @@ export const ru: Dict = {
   audioBatchTitle: "Общая генерация",
   audioSynthesizeAll: "Озвучить всё",
   audioSynthesizeMissing: "Доозвучить отсутствующие и изменённые",
+  openRunningQueue: "Управление очередью",
   audioProgress: "Обработано {done} из {total} реплик",
   audioSummary: "Готово: {ready} · Осталось: {remaining} · Устарело: {stale}",
   audioBatchDone: "Готово. Озвучено: {gen}, взято из кэша: {cached}.",

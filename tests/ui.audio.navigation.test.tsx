@@ -159,7 +159,9 @@ describe("UI: Gemini TTS queue across tab navigation", () => {
     await waitFor(() => expect(calls).toHaveLength(2));
 
     // Return to Озвучка mid-queue -> live controls visible
-    await user.click(screen.getByRole("tab", { name: "Озвучка" }));
+    await waitFor(() => expect(screen.getByTestId("live-tts").textContent).toContain("1 из 3"));
+    await user.click(screen.getByRole("button", { name: "Управление очередью" }));
+    expect(screen.queryByTestId("live-tts")).toBeNull();
     const panel = await screen.findByTestId("audio-queue-panel");
     await user.click(within(panel).getByRole("button", { name: "Пауза" }));
 

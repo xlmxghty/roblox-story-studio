@@ -159,6 +159,7 @@ export function AudioTab(props: {
   voiceChapterRequest?: number | null;
   onVoiceChapterHandled?: () => void;
   onOpenSettings?: () => void;
+  onProgressChange?: (value: { done: number; total: number } | null) => void;
   onBusyChange?: (busy: boolean) => void;
 }) {
   const { repo, platform, t, err } = useApp();
@@ -173,6 +174,8 @@ export function AudioTab(props: {
 
   const [batchBusy, setBatchBusy] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const { onProgressChange } = props;
+  useEffect(() => { onProgressChange?.(progress); }, [progress, onProgressChange]);
   const [queueState, setQueueState] = useState<AudioQueueState | null>(null);
   const [busyLineId, setBusyLineId] = useState<string | null>(null);
   const [previewCharId, setPreviewCharId] = useState<string | null>(null);

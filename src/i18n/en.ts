@@ -279,6 +279,7 @@ export const en = {
   audioBatchTitle: "Audio generation",
   audioSynthesizeAll: "Voice all",
   audioSynthesizeMissing: "Voice missing & outdated",
+  openRunningQueue: "Manage queue",
   audioProgress: "Processed {done} of {total} lines",
   audioSummary: "Ready: {ready} · Remaining: {remaining} · Outdated: {stale}",
   audioBatchDone: "Done. Generated: {gen}, from cache: {cached}.",
