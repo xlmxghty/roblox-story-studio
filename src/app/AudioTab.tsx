@@ -1,4 +1,4 @@
-import { VoiceProfiles } from "./VoiceProfiles";
+import { loadProfiles, VoiceProfiles } from "./VoiceProfiles";
 import type { Character } from "../core/types";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Analysis, AnalysisCharacter, AnalysisLine } from "../core/analysis/types";
@@ -169,6 +169,7 @@ export function AudioTab(props: {
   const { dir } = props;
 
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
+  const [profiles, setProfiles] = useState(() => loadProfiles(platform.settings));
   const [manifest, setManifest] = useState<AudioManifest | null>(null);
   const [chapterManifest, setChapterManifest] = useState<ChapterManifest | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -777,7 +778,7 @@ export function AudioTab(props: {
               </button>
             </div>
 
-            <VoiceProfiles name={char.name} voice={voice} busy={anyTtsOpBusy}
+            <VoiceProfiles rows={profiles} setRows={setProfiles} name={char.name} voice={voice} busy={anyTtsOpBusy}
               image={props.avatars?.find(a => a.id === char.imageCharacterId)?.image.sha256}
               apply={v => updateCharacterVoice(char.id, v)} />
             <div className="row wrap">

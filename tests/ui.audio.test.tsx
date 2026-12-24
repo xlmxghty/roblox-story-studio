@@ -442,8 +442,16 @@ it("reuses a local voice in another project only after confirmation", async () =
   await user.click(dest.getByText("Применить голос"));
   await user.click(screen.getByText("Отмена"));
   expect((await second.repo.loadAudioManifest(second.proj.dir))?.characterVoices[second.liza.id]).toBeUndefined();
-  await user.click(dest.getByText("Применить голос"));
+  // Another expanded card replaces the same named profile while this selection remains open.
+  const other = within(screen.getByTestId("voice-char-" + second.arina.id));
+  await user.selectOptions(other.getByLabelText("Голос: Арина"), "Puck");
+  await user.click(other.getByText(/Локальные профили/));
+  await user.click(other.getByText("Сохранить профиль"));
   await user.click(screen.getByText("OK"));
-  await waitFor(async () => expect((await second.repo.loadAudioManifest(second.proj.dir))?.characterVoices[second.liza.id]?.voiceName).toBe("Kore"));
+  await other.findByText("Сохранено локально");
+  await user.click(dest.getByText("Применить голос"));
+  expect(screen.getByRole("alertdialog").textContent).toContain("Puck");
+  await user.click(screen.getByText("OK"));
+  await waitFor(async () => expect((await second.repo.loadAudioManifest(second.proj.dir))?.characterVoices[second.liza.id]?.voiceName).toBe("Puck"));
   expect(p.ttsCalls).toHaveLength(0);
 });

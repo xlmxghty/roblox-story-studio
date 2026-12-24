@@ -31,12 +31,12 @@ export function loadProfiles(settings: AppSettings): Profile[] | null {
   } catch { return null; }
 }
 
-export function VoiceProfiles({ name, image, voice, busy, apply }: {
+export function VoiceProfiles({ name, image, voice, busy, apply, rows, setRows }: {
+  rows: Profile[] | null; setRows: (rows: Profile[] | null) => void;
   name: string; image?: string; voice?: VoiceProfile; busy: boolean; apply: (v: VoiceProfile) => Promise<void>;
 }) {
   const { platform, uiLang, confirm } = useApp();
   const l = (en: string, ru: string) => uiLang === "ru" ? ru : en;
-  const [rows, setRows] = useState(() => loadProfiles(platform.settings));
   const [choice, select] = useState("");
   const [notice, report] = useState("");
   const selected = rows?.find(p => p.name === choice);
