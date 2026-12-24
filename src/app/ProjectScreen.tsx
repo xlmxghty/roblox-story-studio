@@ -110,6 +110,7 @@ export function ProjectScreen(props: {
   const [resumeError, setResumeError] = useState<string | null>(null);
   const [resumeNeedsKey, setResumeNeedsKey] = useState(false);
   const [analysisRev, setAnalysisRev] = useState(0);
+  const [audioBusy, setAudioBusy] = useState(false);
 
   const pending = useRef<string | null>(null);
   const timer = useRef<number | undefined>(undefined);
@@ -470,14 +471,17 @@ export function ProjectScreen(props: {
 
       {tab === "backgrounds" && <BackgroundsTab key={analysisRev} dir={dir} format={data.format} />}
 
-      {tab === "audio" && (
-        <AudioTab
-          key={analysisRev}
-          dir={dir}
-          voiceChapterRequest={voiceChapterReq}
-          onVoiceChapterHandled={() => setVoiceChapterReq(null)}
-          onOpenSettings={props.onOpenSettings}
-        />
+      {(tab === "audio" || audioBusy) && (
+        <div hidden={tab !== "audio"} style={tab === "audio" ? undefined : { display: "none" }}>
+          <AudioTab
+            key={analysisRev}
+            dir={dir}
+            voiceChapterRequest={voiceChapterReq}
+            onVoiceChapterHandled={() => setVoiceChapterReq(null)}
+            onOpenSettings={props.onOpenSettings}
+            onBusyChange={setAudioBusy}
+          />
+        </div>
       )}
 
       {tab === "video" && (
