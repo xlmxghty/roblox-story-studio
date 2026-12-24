@@ -69,7 +69,7 @@ export function createBuilderFromAnalysis(analysis: Analysis, bible: StoryBible)
 export function appendGeneratedLines(
   builder: AnalysisBuilder,
   rawLines: RawGeneratedLine[],
-  opts: { bible: StoryBible; fallbackLocationName: string },
+  opts: { bible: StoryBible; fallbackLocationName: string; startNewScene?: boolean },
 ): AnalysisLine[] {
   const includeNarrator = Boolean(opts.bible.params.includeNarrator);
   const added: AnalysisLine[] = [];
@@ -101,7 +101,10 @@ export function appendGeneratedLines(
     if (!text) continue;
 
     const loc = findLocation(raw.location);
-    builder.setLocation(loc.name, loc.description);
+    const prevLine = builder.lines[builder.lines.length - 1];
+    const sameLocAsPrev = prevLine ? prevLine.locationId === loc.id : false;
+    const explicitBreak = Boolean(opts.startNewScene && added.length === 0 && sameLocAsPrev);
+    builder.setLocation(loc.name, loc.description, explicitBreak ? { explicitBreak: true } : undefined);
 
     const wantsNarration = raw.kind === "narration" && includeNarrator;
     if (wantsNarration) {

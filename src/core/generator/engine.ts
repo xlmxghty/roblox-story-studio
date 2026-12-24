@@ -388,6 +388,7 @@ export async function generateStoryScript(opts: GenerateScriptOptions): Promise<
       appendGeneratedLines(builder, result.lines, {
         bible,
         fallbackLocationName: firstScene.location,
+        startNewScene: builder.lines.length > 0,
       });
       for (const s of batchScenes) completed.add(s.index);
       for (const note of result.stateUpdate) rollingSummary.push(note);
