@@ -1,3 +1,4 @@
+import { YouTubeTab } from "./YouTubeTab";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnalysisCancelled, DEFAULT_GEMINI_MODEL } from "../core/analysis/gemini";
 import { generateStoryScript } from "../core/generator/engine";
@@ -96,7 +97,7 @@ export function ProjectScreen(props: {
   const [project, setProject] = useState<LoadedProject | null>(null);
   const [data, setData] = useState<ProjectData | null>(null);
   const [text, setText] = useState("");
-  const [tab, setTab] = useState<"script" | "chapters" | "analysis" | "backgrounds" | "audio" | "video" | "characters">(
+  const [tab, setTab] = useState<"script" | "chapters" | "analysis" | "backgrounds" | "audio" | "video" | "characters" | "youtube">(
     props.initialTab ?? "script",
   );
   const [save, setSave] = useState<SaveState>("saved");
@@ -429,6 +430,7 @@ export function ProjectScreen(props: {
         <button role="tab" aria-selected={tab === "video"} className={tab === "video" ? "tab active" : "tab"} onClick={() => setTab("video")}>
           {t("tabVideo")}
         </button>
+        <button role="tab" aria-selected={tab === "youtube"} className={tab === "youtube" ? "tab active" : "tab"} onClick={() => setTab("youtube")}>YouTube</button>
         <button role="tab" aria-selected={tab === "characters"} className={tab === "characters" ? "tab active" : "tab"} onClick={() => setTab("characters")}>
           {t("tabCharacters")} ({data.characters.length})
         </button>
@@ -469,6 +471,9 @@ export function ProjectScreen(props: {
         <AnalysisTab key={analysisRev} dir={dir} data={data} flushScript={flush} onData={setData} onScriptText={setText} />
       )}
 
+      <div hidden={tab !== "youtube"}>
+        <YouTubeTab key={dir} dir={dir} data={data} script={text} bible={bibleState?.bible} active={tab === "youtube"} />
+      </div>
       {tab === "backgrounds" && <BackgroundsTab key={analysisRev} dir={dir} format={data.format} />}
 
       {(tab === "audio" || audioBusy) && (

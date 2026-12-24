@@ -32,7 +32,7 @@ export interface Platform {
   pickSaveVideoPath?(defaultPath: string): Promise<string | null>;
   revealInFinder(path: string): Promise<void>;
   /** Open an allowed external HTTPS URL (e.g. Google AI Studio) in the user's default system browser. */
-  openExternalUrl?(url: string): Promise<void>;
+  openExternalUrl?(url: string, browser?: "Microsoft Edge"): Promise<void>;
   /** Copy plain text (e.g. a generated background prompt) to the system clipboard. */
   copyText?(text: string): Promise<void>;
   autosaveMs: number;

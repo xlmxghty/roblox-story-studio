@@ -110,3 +110,11 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .video-chip-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .video-issues-list { display: flex; flex-direction: column; gap: 8px; }
 .video-issue-row { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); }
+
+.tabs { flex-wrap: wrap; }
+.yt-draft { max-width: 850px; margin: auto; padding-bottom: 24px; }
+.yt-draft .row { flex-wrap: wrap; }
+.yt-draft .field { margin-top: 16px; }
+.yt-draft textarea { font-family: inherit; }
+.yt-option { border-left: 3px solid var(--accent); padding: 0 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.yt-draft p[role=status] { position: sticky; top: 0; background: var(--panel); padding: 8px; }

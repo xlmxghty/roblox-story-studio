@@ -323,12 +323,12 @@ export async function createTauriPlatform(): Promise<Platform> {
       return chosen.toLowerCase().endsWith(".mp4") ? chosen : `${chosen}.mp4`;
     },
     revealInFinder: (path) => revealItemInDir(path),
-    async openExternalUrl(url: string): Promise<void> {
+    async openExternalUrl(url: string, browser?: "Microsoft Edge"): Promise<void> {
       const parsed = new URL(url);
       if (parsed.protocol !== "https:" || parsed.hostname !== "aistudio.google.com") {
         throw new Error(`Disallowed external URL: ${url}`);
       }
-      await openUrl(url);
+      await openUrl(url, browser);
     },
     async copyText(text: string): Promise<void> {
       if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
