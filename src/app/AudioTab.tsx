@@ -1,3 +1,5 @@
+import { VoiceProfiles } from "./VoiceProfiles";
+import type { Character } from "../core/types";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Analysis, AnalysisCharacter, AnalysisLine } from "../core/analysis/types";
 import {
@@ -159,6 +161,7 @@ export function AudioTab(props: {
   voiceChapterRequest?: number | null;
   onVoiceChapterHandled?: () => void;
   onOpenSettings?: () => void;
+  avatars?: Character[];
   onProgressChange?: (value: { done: number; total: number } | null) => void;
   onBusyChange?: (busy: boolean) => void;
 }) {
@@ -288,6 +291,12 @@ export function AudioTab(props: {
     };
     const merged: VoiceProfile = { ...prev, ...patch };
     nextVoices[charId] = merged;
+    const preview = previewUrlsRef.current[charId];
+    if (preview) {
+      URL.revokeObjectURL(preview);
+      delete previewUrlsRef.current[charId];
+      setPreviewUrls({ ...previewUrlsRef.current });
+    }
 
     const next: AudioManifest = {
       ...manifest,
@@ -768,6 +777,9 @@ export function AudioTab(props: {
               </button>
             </div>
 
+            <VoiceProfiles name={char.name} voice={voice} busy={anyTtsOpBusy}
+              image={props.avatars?.find(a => a.id === char.imageCharacterId)?.image.sha256}
+              apply={v => updateCharacterVoice(char.id, v)} />
             <div className="row wrap">
               <label className="inline">
                 <span>{t("audioEngineLabel")}</span>

@@ -417,3 +417,33 @@ describe("UI: Audio / TTS tab (Stage 2)", () => {
     await waitFor(() => expect(isProjectCheckRunning()).toBe(false));
   });
 });
+
+it("reuses a local voice in another project only after confirmation", async () => {
+  const p = fakePlatform(tempRoot());
+  const first = await seedAnalyzedProject(p);
+  const user = userEvent.setup();
+  const view = mount(p);
+  await user.click(await screen.findByRole("button", { name: "ОзвучкаТест" }));
+  await user.click(await screen.findByRole("tab", { name: "Озвучка" }));
+  await user.selectOptions(await screen.findByLabelText("Голос: Арина"), "Kore");
+  const source = within(screen.getByTestId("voice-char-" + first.arina.id));
+  await user.click(source.getByText(/Локальные профили/));
+  await user.click(source.getByText("Сохранить профиль"));
+  await user.click(screen.getByText("OK"));
+  await source.findByText("Сохранено локально");
+  view.unmount();
+  const second = await seedAnalyzedProject(p);
+  const { ProjectScreen } = await import("../src/app/ProjectScreen");
+  render(<AppProvider platform={p} initialLang="ru"><ProjectScreen dir={second.proj.dir} onBack={() => {}} /></AppProvider>);
+  await user.click(await screen.findByRole("tab", { name: "Озвучка" }));
+  const dest = within(await screen.findByTestId("voice-char-" + second.liza.id));
+  await user.click(dest.getByText(/Локальные профили/));
+  await user.selectOptions(dest.getByLabelText("Профиль для Лиза"), "Арина");
+  await user.click(dest.getByText("Применить голос"));
+  await user.click(screen.getByText("Отмена"));
+  expect((await second.repo.loadAudioManifest(second.proj.dir))?.characterVoices[second.liza.id]).toBeUndefined();
+  await user.click(dest.getByText("Применить голос"));
+  await user.click(screen.getByText("OK"));
+  await waitFor(async () => expect((await second.repo.loadAudioManifest(second.proj.dir))?.characterVoices[second.liza.id]?.voiceName).toBe("Kore"));
+  expect(p.ttsCalls).toHaveLength(0);
+});

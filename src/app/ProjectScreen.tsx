@@ -495,6 +495,7 @@ export function ProjectScreen(props: {
             voiceChapterRequest={voiceChapterReq}
             onVoiceChapterHandled={() => setVoiceChapterReq(null)}
             onOpenSettings={props.onOpenSettings}
+            avatars={data.characters}
             onProgressChange={setAudioProgress}
             onBusyChange={setAudioBusy}
           />

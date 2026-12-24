@@ -1,3 +1,4 @@
+import { loadProfiles } from "./VoiceProfiles";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DEFAULT_GEMINI_MODEL, analyzeWithGemini } from "../core/analysis/gemini";
 import { analyzeLocal, type ScriptFormat } from "../core/analysis/local";
@@ -29,6 +30,7 @@ export function AnalysisTab(props: {
 }) {
   const { repo, platform, t, err, confirm } = useApp();
   const { dir, data } = props;
+  const [profiles] = useState(() => loadProfiles(platform.settings) ?? []);
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [format, setFormat] = useState<"auto" | ScriptFormat>("auto");
@@ -238,7 +240,7 @@ export function AnalysisTab(props: {
                       <option value="">{t("noImage")}</option>
                       {data.characters.map((p) => (
                         <option key={p.id} value={p.id}>
-                          {p.name}
+                          {p.name}{profiles.filter(profile => profile.image && profile.image === p.image.sha256).map(profile => " · ★ " + profile.name).join("")}
                         </option>
                       ))}
                     </select>
