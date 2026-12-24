@@ -161,7 +161,7 @@ export function renderScriptFromAnalysis(analysis: Analysis): string {
   let currentLocId: string | null = null;
 
   for (const line of analysis.lines) {
-    if (line.locationId !== currentLocId) {
+    if (line.locationId !== currentLocId || line.sceneBreak) {
       const loc = locById.get(line.locationId);
       if (loc) {
         if (out.length > 0) out.push("");

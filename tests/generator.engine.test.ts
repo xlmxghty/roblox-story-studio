@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AnalysisCancelled, GeminiError, type GeminiRequest, type GeminiTransport } from "../src/core/analysis/gemini";
+import { analyzeLocal } from "../src/core/analysis/local";
+import { buildScenes } from "../src/core/analysis/scenes";
 import { generateStoryPlan, generateStoryScript } from "../src/core/generator/engine";
 import { detectManualEdits, renderScriptFromAnalysis } from "../src/core/generator/serialize";
 import type { StoryBible, StoryGenerationParams } from "../src/core/generator/types";
@@ -294,5 +296,61 @@ describe("generator engine", () => {
     expect(check.hasManualEdits).toBe(true);
     expect(check.manualIndices).toEqual([1]);
     expect(check.manualLineIds).toEqual([second.id]);
+  });
+
+  it("handles two planned scenes across locations, unknown-location fallback, and round-trips explicit same-location sceneBreak", async () => {
+    const planJson = JSON.stringify({
+      title: "Room 404",
+      synopsis: "Two friends escape a locked room.",
+      characters: [
+        { name: "Alex", aliases: [], role: "lead", voiceNote: "" },
+        { name: "Mia", aliases: [], role: "co-lead", voiceNote: "" },
+      ],
+      locations: [
+        { name: "Room 404", description: "Dim locked room" },
+        { name: "Hallway", description: "Long empty corridor" },
+      ],
+      scenes: [
+        { index: 1, title: "Locked In", location: "Room 404", participants: ["Alex", "Mia"], summary: "Discover lock", transition: "cut" },
+        { index: 2, title: "Escape", location: "Hallway", participants: ["Alex", "Mia"], summary: "Step outside", transition: "fade" },
+      ],
+    });
+
+    const batchJson = JSON.stringify({
+      lines: [
+        { kind: "dialogue", speaker: "Alex", text: "The door is locked.", emotion: "scared", intonation: "", action: "", location: "Room 404", transition: "cut" },
+        { kind: "dialogue", speaker: "Mia", text: "Check the vent.", emotion: "thoughtful", intonation: "", action: "", location: "UnknownPlace", transition: "cut" },
+        { kind: "dialogue", speaker: "Alex", text: "We made it out!", emotion: "excited", intonation: "", action: "", location: "Hallway", transition: "fade" },
+      ],
+      stateUpdate: ["Escaped Room 404."],
+    });
+
+    const bible = await generateStoryPlan({
+      params: { ...SAMPLE_PARAMS_RU, language: "en", characterCount: 2 },
+      transport: { async generate() { return planJson; } },
+    });
+
+    const res = await generateStoryScript({
+      bible,
+      transport: { async generate() { return batchJson; } },
+      scenesPerBatch: 2,
+    });
+
+    // Direct analysis: unknown location falls back to firstScene.location ("Room 404"), while "Hallway" starts scene 2
+    const directScenes = buildScenes(res.analysis);
+    expect(directScenes).toHaveLength(2);
+    expect(directScenes.map((s) => s.lineIds.length)).toEqual([2, 1]);
+    expect(directScenes[1]!.transition).toBe("fade");
+
+    // Re-parsing rendered script preserves the 2 scenes
+    const reparsed = analyzeLocal({ text: res.scriptText, language: "en", scriptSha256: "x", projectCharacters: [] });
+    expect(buildScenes(reparsed).map((s) => s.lineIds.length)).toEqual([2, 1]);
+
+    // Explicit same-location sceneBreak is rendered with a [Location: ...] header and round-trips through analyzeLocal
+    res.analysis.lines[1]!.sceneBreak = true;
+    const withBreakText = renderScriptFromAnalysis(res.analysis);
+    expect(withBreakText.match(/\[Location: Room 404/g)).toHaveLength(2);
+    const reparsedBreak = analyzeLocal({ text: withBreakText, language: "en", scriptSha256: "x", projectCharacters: [] });
+    expect(buildScenes(reparsedBreak).map((s) => s.lineIds.length)).toEqual([1, 1, 1]);
   });
 });
