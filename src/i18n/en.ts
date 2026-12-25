@@ -41,6 +41,8 @@ export const en = {
   scriptRequired: "Add the story text (paste or import).",
 
   back: "Projects",
+  guideMode: "Step by step",
+  guideNext: "Next",
   tabScript: "Script",
   tabCharacters: "Characters",
   saved: "Saved",

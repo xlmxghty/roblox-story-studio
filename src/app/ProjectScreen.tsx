@@ -86,6 +86,9 @@ function CharacterCard(props: {
   );
 }
 
+const route = ["script", "characters", "analysis", "backgrounds", "audio", "video", "shorts", "youtube"] as const;
+type Stage = typeof route[number];
+
 export function ProjectScreen(props: {
   dir: string;
   initialTab?: "video";
@@ -101,6 +104,20 @@ export function ProjectScreen(props: {
   const [tab, setTab] = useState<"script" | "chapters" | "analysis" | "backgrounds" | "audio" | "video" | "characters" | "youtube">(
     props.initialTab ?? "script",
   );
+  const [guided, guide] = useState(false);
+  const [videoMode, changeMode] = useState<"full" | "trailer" | "factory">(props.initialVideoMode ?? "full");
+  const restored = useRef(false);
+  const stage: Stage = tab === "video" && videoMode !== "full" ? "shorts" : tab === "chapters" ? "script" : tab;
+  const step = route.indexOf(stage);
+  function visit(target: Stage) {
+    if (target === "shorts" || target === "video") {
+      changeMode(target === "shorts" ? "trailer" : "full");
+      setTab("video");
+    } else setTab(target);
+  }
+  useEffect(() => {
+    if (guided && data && tab !== "chapters") platform.settings.set("guide.v1." + data.id, stage);
+  }, [guided, data?.id, stage, tab, platform]);
   const [save, setSave] = useState<SaveState>("saved");
   const [message, setMessage] = useState<string | null>(null);
   const [title, setTitle] = useState("");
@@ -130,6 +147,15 @@ export function ProjectScreen(props: {
     ])
       .then(([p, bState, chapMf, bibleExists]) => {
         if (!alive) return;
+        if (!restored.current) {
+          restored.current = true;
+          const saved = platform.settings.get("guide.v1." + p.data.id);
+          const resume = route.find(item => item === saved);
+          if (resume && !props.initialTab) {
+            guide(true);
+            visit(resume);
+          }
+        }
         setProject(p);
         setData(p.data);
         setText(p.scriptText);
@@ -313,6 +339,7 @@ export function ProjectScreen(props: {
     return <section>{message ? <p className="error">{message}</p> : null}<button className="btn" onClick={props.onBack}>{t("back")}</button></section>;
   }
 
+  const labels = [t("tabScript"), t("tabCharacters"), t("tabAnalysis"), t("tabBackgrounds"), t("tabAudio"), t("tabVideo"), "Shorts", "YouTube"];
   const saveLabel =
     save === "saved" ? t("saved") : save === "saving" ? t("saving") : save === "unsaved" ? t("unsaved") : t("saveFailed", { msg: "" });
 
@@ -412,8 +439,21 @@ export function ProjectScreen(props: {
       )}
       {message && <p className="error" role="alert">{message}</p>}
 
+      <div className="row wrap" style={{ marginBottom: 8 }}>
+        <button className="btn" aria-pressed={guided} onClick={() => {
+          if (guided) platform.settings.set("guide.v1." + data.id, "");
+          guide(!guided);
+        }}>{t("guideMode")}</button>
+        {guided && <>
+          <strong role="status">{step + 1}/{route.length} · {labels[step]}</strong>
+          {step > 0 && <button className="btn" onClick={() => visit(route[step - 1]!)}>← {labels[step - 1]}</button>}
+          {step + 1 < route.length && <button className="btn primary" onClick={() => visit(route[step + 1]!)}>
+            {t("guideNext")} · {labels[step + 1]} →
+          </button>}
+        </>}
+      </div>
       {save === "saved" && !resuming && (
-        <ProjectCheck key={tab} dir={dir} data={data} hasText={!!text.trim()} navigate={setTab} running={audioBusy} />
+        <ProjectCheck key={tab} dir={dir} data={data} hasText={!!text.trim()} navigate={visit} running={audioBusy} />
       )}
       {audioBusy && tab !== "audio" && (
         <div className="notice row between wrap" data-testid="live-tts">
@@ -439,7 +479,7 @@ export function ProjectScreen(props: {
         <button role="tab" aria-selected={tab === "audio"} className={tab === "audio" ? "tab active" : "tab"} onClick={() => setTab("audio")}>
           {t("tabAudio")}
         </button>
-        <button role="tab" aria-selected={tab === "video"} className={tab === "video" ? "tab active" : "tab"} onClick={() => setTab("video")}>
+        <button role="tab" aria-selected={tab === "video"} className={tab === "video" ? "tab active" : "tab"} onClick={() => visit("video")}>
           {t("tabVideo")}
         </button>
         <button role="tab" aria-selected={tab === "youtube"} className={tab === "youtube" ? "tab active" : "tab"} onClick={() => setTab("youtube")}>YouTube</button>
@@ -515,7 +555,8 @@ export function ProjectScreen(props: {
           dir={dir}
           data={data}
           onData={setData}
-          initialMode={props.initialVideoMode}
+          initialMode={videoMode}
+          onModeChange={changeMode}
           onNavigateTab={setTab}
         />
       )}

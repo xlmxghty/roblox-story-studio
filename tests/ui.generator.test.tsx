@@ -9,7 +9,7 @@ import { AppProvider } from "../src/app/context";
 import { GeminiError } from "../src/core/analysis/gemini";
 import { generateStoryPlan, generateStoryScript } from "../src/core/generator/engine";
 import { ProjectRepository } from "../src/core/repository";
-import { nodeFs, tempRoot } from "./helpers/nodeFs";
+import { nodeFs, tempRoot, fixture } from "./helpers/nodeFs";
 import { fakePlatform, type FakePlatform } from "./helpers/platform";
 
 function mount(p: FakePlatform, lang: "ru" | "en" = "ru") {
@@ -69,6 +69,30 @@ describe("UI: AI story generator (Stage B)", () => {
 
     await user.click(screen.getByRole("button", { name: "Открыть настройки" }));
     expect(await screen.findByText(/Gemini API/i)).toBeTruthy();
+  });
+
+  it("links the confirmed Maya image to an exact generated role and leaves TTS untouched", async () => {
+    const p = fakePlatform(tempRoot());
+    await p.secrets.set("gemini_api_key", "test-key");
+    p.geminiAnswers.push(...[PLAN_JSON, BATCH1_JSON, BATCH2_JSON].map(raw => raw.replaceAll("Аня", "Maya")));
+    const user = userEvent.setup();
+    mount(p);
+    await user.click((await screen.findAllByRole("button", { name: "Создать с AI" }))[0]!);
+    await user.click(screen.getByText(/Применить шаблон/));
+    p.queue.push([fixture("hero.png")]);
+    await user.click(screen.getByText("Выбрать аватар Maya"));
+    await user.click(await screen.findByText("OK"));
+    await user.type(screen.getByLabelText("Идея истории"), "A locked room");
+    await user.click(screen.getByRole("button", { name: "Создать план истории" }));
+    await user.click(await screen.findByRole("button", { name: "Сгенерировать сценарий" }));
+    await screen.findByRole("tab", { name: "Анализ" });
+    const repo = new ProjectRepository(nodeFs, p.projectsRoot);
+    const dir = (await repo.list())[0]!.dir;
+    const { data } = await repo.load(dir);
+    expect(data.characters[0]?.name).toBe("Maya");
+    expect((await repo.loadAnalysis(dir))?.characters.find(c => c.name === "Maya")?.imageCharacterId).toBe(data.characters[0]!.id);
+    expect((await repo.loadStoryBible(dir))?.bible.params).toMatchObject({ language: "en", targetDurationSec: 360, format: "16:9" });
+    expect(p.ttsCalls).toHaveLength(0);
   });
 
   it("runs full flow: setup -> editable Story Bible -> script generation -> opens normal project with synced sha256", async () => {

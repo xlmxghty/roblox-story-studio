@@ -1,3 +1,5 @@
+import { matchImages } from "../core/analysis/builder";
+import { LanternTemplate, type LanternAvatar, lanternBrief } from "./LanternTemplate";
 import { useEffect, useRef, useState } from "react";
 import { AnalysisCancelled, DEFAULT_GEMINI_MODEL } from "../core/analysis/gemini";
 import { buildScenes } from "../core/analysis/scenes";
@@ -84,6 +86,8 @@ export function GenerateStoryScreen(props: {
   const [idea, setIdea] = useState("");
   const [genre, setGenre] = useState<StoryGenre>("drama");
   const [customGenre, setCustomGenre] = useState("");
+  const [lantern, enableLantern] = useState(false);
+  const [avatar, selectAvatar] = useState<LanternAvatar>();
   const [language, setLanguage] = useState<Lang>(uiLang);
   const [durationMin, setDurationMin] = useState(3);
   const [characterCount, setCharacterCount] = useState(3);
@@ -96,6 +100,7 @@ export function GenerateStoryScreen(props: {
   const [planning, setPlanning] = useState(false);
 
   // Step 3: script / chapter generation state
+  const mayaId = useRef<string | undefined>(undefined);
   const [projectDir, setProjectDir] = useState<string | null>(null);
   const [latestAnalysis, setLatestAnalysis] = useState<Analysis | null>(null);
   const [latestState, setLatestState] = useState<StoryBibleState | null>(null);
@@ -244,7 +249,7 @@ export function GenerateStoryScreen(props: {
             contentMode: bible.contentMode,
             scriptText: "",
             scriptSource: "generated",
-            characters: [],
+            characters: avatar ? [avatar] : [],
           });
           dir = created.dir;
           setProjectDir(dir);
@@ -314,8 +319,9 @@ export function GenerateStoryScreen(props: {
           format: bible.params.format,
           scriptText: "",
           scriptSource: "generated",
-          characters: [],
+          characters: avatar ? [avatar] : [],
         });
+        mayaId.current = created.data.characters[0]?.id;
         dir = created.dir;
         setProjectDir(dir);
         const initialState: StoryBibleState = {
@@ -332,6 +338,11 @@ export function GenerateStoryScreen(props: {
       }
 
       const targetDir = dir;
+      function linkConfirmedAvatar(analysis: Analysis) {
+        const id = mayaId.current;
+        if (id && analysis.characters.filter(c => c.kind === "character" && c.name.trim().toLowerCase() === "maya").length === 1)
+          matchImages(analysis, [{ id, name: "Maya" }]);
+      }
       const result = await generateStoryScript({
         bible,
         transport: platform.gemini,
@@ -339,11 +350,13 @@ export function GenerateStoryScreen(props: {
         signal: ctrl.signal,
         resumeFrom: resume && latestAnalysis && latestState ? { analysis: latestAnalysis, state: latestState } : undefined,
         onBatchComplete: async (snap) => {
+          linkConfirmedAvatar(snap.analysis);
           await repo.saveGeneratedSnapshot(targetDir, snap.scriptText, snap.analysis, snap.state);
           setLatestAnalysis(snap.analysis);
           setLatestState(snap.state);
         },
         onInterrupted: async (snap) => {
+          linkConfirmedAvatar(snap.analysis);
           await repo.saveGeneratedSnapshot(targetDir, snap.scriptText, snap.analysis, snap.state);
           setLatestAnalysis(snap.analysis);
           setLatestState(snap.state);
@@ -466,6 +479,15 @@ export function GenerateStoryScreen(props: {
 
       {step === "setup" && (
         <div>
+          <LanternTemplate active={lantern} avatar={avatar} select={selectAvatar} disabled={planning} apply={() => {
+            enableLantern(true);
+            setLanguage("en");
+            setFormat("16:9");
+            selectContentMode("standard");
+            setDurationMin(6);
+            setGenre("mystery");
+            setNotes(old => [old, lanternBrief].filter(Boolean).join("\n"));
+          }} />
           {/* V4 Content Format Selector */}
           <div className="field" data-testid="content-mode-selector">
             <span>{t("contentModeLabel")}</span>
@@ -600,7 +622,7 @@ export function GenerateStoryScreen(props: {
                   <div className="field">
                     <span>{t("genDurationLabel")}</span>
                     <div className="row wrap">
-                      {DURATION_PRESETS_MIN.map((m) => (
+                      {(lantern ? [1, 3, 5, 6, 7, 8, 10] : DURATION_PRESETS_MIN).map((m) => (
                         <button
                           key={m}
                           type="button"

@@ -1,3 +1,4 @@
+import { LanternTemplate, type LanternAvatar } from "./LanternTemplate";
 import { useState } from "react";
 import { importScriptFile } from "../core/textImport";
 import type { Lang, PickedFile, ScriptSource, VideoFormat } from "../core/types";
@@ -27,6 +28,8 @@ export function baseName(file: string): string {
 export function NewProjectScreen(props: { onCancel: () => void; onCreated: (dir: string) => void }) {
   const { platform, repo, t, err, uiLang } = useApp();
   const [name, setName] = useState("");
+  const [lantern, enableLantern] = useState(false);
+  const [avatar, selectAvatar] = useState<LanternAvatar>();
   const [language, setLanguage] = useState<Lang>(uiLang);
   const [format, setFormat] = useState<VideoFormat>("16:9");
   const [text, setText] = useState("");
@@ -86,7 +89,7 @@ export function NewProjectScreen(props: { onCancel: () => void; onCreated: (dir:
         scriptText: text,
         scriptSource: source,
         scriptOriginal: original,
-        characters: chars.map((c) => ({ name: c.name || baseName(c.file.name), file: c.file })),
+        characters: [...(avatar ? [avatar] : []), ...chars.map((c) => ({ name: c.name || baseName(c.file.name), file: c.file }))],
       });
       props.onCreated(project.dir);
     } catch (e) {
@@ -101,6 +104,11 @@ export function NewProjectScreen(props: { onCancel: () => void; onCreated: (dir:
         <h1>{t("newProjectTitle")}</h1>
       </header>
 
+      <LanternTemplate active={lantern} avatar={avatar} select={selectAvatar} disabled={busy} apply={() => {
+        enableLantern(true);
+        setLanguage("en");
+        setFormat("16:9");
+      }} />
       <label className="field">
         <span>{t("fieldName")}</span>
         <input value={name} onChange={(e) => setName(e.target.value)} placeholder={t("fieldNamePlaceholder")} />

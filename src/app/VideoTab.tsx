@@ -89,12 +89,15 @@ export function VideoTab(props: {
   data: ProjectData;
   onData: (data: ProjectData) => void;
   initialMode?: "full" | "trailer" | "factory";
+  onModeChange?: (mode: "full" | "trailer" | "factory") => void;
   onNavigateTab?: (tab: ReadinessTargetTab) => void;
 }) {
   const { repo, platform, t, err, confirm } = useApp();
   const { dir, data, onNavigateTab } = props;
 
-  const [videoSubMode, setVideoSubMode] = useState<"full" | "trailer" | "factory">(props.initialMode ?? "full");
+  const [localMode, setLocalMode] = useState<"full" | "trailer" | "factory">(props.initialMode ?? "full");
+  const videoSubMode = props.onModeChange ? props.initialMode ?? "full" : localMode;
+  const setVideoSubMode = props.onModeChange ?? setLocalMode;
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [bible, setBible] = useState<StoryBible | null>(null);
   const [chapterManifest, setChapterManifest] = useState<ChapterManifest | null>(null);

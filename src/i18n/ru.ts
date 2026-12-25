@@ -43,6 +43,8 @@ export const ru: Dict = {
   scriptRequired: "Добавьте текст истории (вставьте или импортируйте).",
 
   back: "Проекты",
+  guideMode: "Пошаговый режим",
+  guideNext: "Далее",
   tabScript: "Сценарий",
   tabCharacters: "Персонажи",
   saved: "Сохранено",
