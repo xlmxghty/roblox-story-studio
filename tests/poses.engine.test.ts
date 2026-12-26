@@ -22,6 +22,7 @@ import { assembleShortsTrailer, buildTrailerVideoTimeline } from "../src/core/sh
 import { resolveSceneBeatCharacters, type CharacterPoseAssetMap } from "../src/core/video/characterPoses";
 import {
   buildPoseAnchor,
+  calibratePosePackAnchors,
   renderVideoFrame,
   type AlphaBounds,
   type LoadedImageAsset,
@@ -422,6 +423,213 @@ describe("Character Pose Packs: deterministic emotion mapping, fallbacks, layout
     expect(dl.dh).toBeCloseTo(800 * expectedScale, 4);
     expect(dl.dx).toBeCloseTo(box.x + (box.width - dl.dw) / 2, 4);
     expect(dl.dy).toBeCloseTo(box.y + (box.height - dl.dh), 4);
+  });
+
+  it("uses ONE uniform pack-wide scale across same-canvas 2048×2048 libraries (M05 & Maya proportions), preserving real pose height differences without face/body zoom jumps", () => {
+    const CANVAS = 2048;
+    const makeSameCanvasEntry = (key: CharacterPoseKey, visibleH: number, visibleW = 780, footY = 1980, centerX = 1024) => {
+      const bounds: AlphaBounds = {
+        minX: centerX - visibleW / 2,
+        maxX: centerX + visibleW / 2,
+        minY: footY - visibleH,
+        maxY: footY,
+        width: visibleW,
+        height: visibleH,
+        centerX,
+      };
+      const asset: LoadedImageAsset = {
+        element: { tag: key } as unknown as HTMLImageElement,
+        width: CANVAS,
+        height: CANVAS,
+        hasAlpha: true,
+      };
+      return { key, asset, bounds };
+    };
+
+    const drawCalls: { el: unknown; dx: number; dy: number; dw: number; dh: number }[] = [];
+    const mockCtx = {
+      clearRect: () => {},
+      createLinearGradient: () => ({ addColorStop: () => {} }),
+      createRadialGradient: () => ({ addColorStop: () => {} }),
+      fillRect: () => {},
+      save: () => {},
+      restore: () => {},
+      beginPath: () => {},
+      moveTo: () => {},
+      lineTo: () => {},
+      arcTo: () => {},
+      arc: () => {},
+      closePath: () => {},
+      fill: () => {},
+      stroke: () => {},
+      clip: () => {},
+      translate: () => {},
+      scale: () => {},
+      measureText: (s: string) => ({ width: s.length * 14 }),
+      fillText: () => {},
+      strokeText: () => {},
+      drawImage: (el: unknown, dx: number, dy: number, dw: number, dh: number) => {
+        drawCalls.push({ el, dx, dy, dw, dh });
+      },
+      filter: "none",
+    } as unknown as CanvasRenderingContext2D;
+    const fakeCanvas = { width: 1920, height: 1080, getContext: () => mockCtx } as unknown as HTMLCanvasElement;
+
+    // 1. M05 real library proportions on 2048×2048: neutral 1427/2048, angry 1655/2048, speaking 1358/2048
+    const m05Calibrated = calibratePosePackAnchors(
+      [
+        makeSameCanvasEntry("neutral", 1427, 760, 1980, 1024),
+        makeSameCanvasEntry("angry", 1655, 890, 1980, 1048), // leaning/raised gesture with shifted bbox center
+        makeSameCanvasEntry("speaking", 1358, 750, 1980, 1018),
+      ],
+      { neutralKey: "neutral", speakingKey: "speaking" },
+    );
+
+    const slotLayout = computeFrameLayout({
+      format: "16:9",
+      characters: [{ id: "m05", name: "M05", hasImage: true, hasAlpha: true, imageAspect: 0.72 }],
+      activeSpeakerId: "m05",
+      subtitleText: "Тест M05",
+      subtitlePosition: "above_speaker",
+    });
+
+    drawCalls.length = 0;
+    renderVideoFrame(fakeCanvas, slotLayout, { background: null, characters: { m05: m05Calibrated.neutral } });
+    renderVideoFrame(fakeCanvas, slotLayout, { background: null, characters: { m05: m05Calibrated.angry } });
+    renderVideoFrame(fakeCanvas, slotLayout, { background: null, characters: { m05: m05Calibrated.speaking } });
+
+    const [dM05Neutral, dM05Angry, dM05Speaking] = drawCalls;
+    // Pixel scale (dw & dh of the 2048×2048 canvas) MUST be 100% identical across all three poses (zero face/head zoom jump!)
+    expect(dM05Angry!.dw).toBeCloseTo(dM05Neutral!.dw, 5);
+    expect(dM05Speaking!.dw).toBeCloseTo(dM05Neutral!.dw, 5);
+    expect(dM05Angry!.dh).toBeCloseTo(dM05Neutral!.dh, 5);
+    expect(dM05Speaking!.dh).toBeCloseTo(dM05Neutral!.dh, 5);
+    // Exact same canvas origin (dx, dy) so floor baseline & camera horizontal center never wobble!
+    expect(dM05Angry!.dx).toBeCloseTo(dM05Neutral!.dx, 5);
+    expect(dM05Speaking!.dx).toBeCloseTo(dM05Neutral!.dx, 5);
+    expect(dM05Angry!.dy).toBeCloseTo(dM05Neutral!.dy, 5);
+    expect(dM05Speaking!.dy).toBeCloseTo(dM05Neutral!.dy, 5);
+
+    // Real height differences are preserved faithfully in rendered pixels (NOT stretched to one equal height!):
+    const m05Scale = dM05Neutral!.dh / CANVAS;
+    const renderedHNeutral = 1427 * m05Scale;
+    const renderedHAngry = 1655 * m05Scale;
+    const renderedHSpeaking = 1358 * m05Scale;
+    expect(renderedHAngry / renderedHNeutral).toBeCloseTo(1655 / 1427, 5);
+    expect(renderedHSpeaking / renderedHNeutral).toBeCloseTo(1358 / 1427, 5);
+    // Tallest pose (angry 1655) fits cleanly inside the slot height (94% of box.height)
+    expect(renderedHAngry).toBeCloseTo(slotLayout.characters[0]!.box.height * 0.94, 3);
+
+    // 2. Maya real library proportions on 2048×2048: neutral 1664/2048, surprised 1532/2048, thinking 1768/2048,
+    //    PLUS a mixed-size 600×900 fallback frame in the same pack to verify safe mixed-resolution fallback!
+    const mayaEntries = [
+      makeSameCanvasEntry("neutral", 1664, 740, 1990, 1020),
+      makeSameCanvasEntry("surprised", 1532, 810, 1990, 1025),
+      makeSameCanvasEntry("thinking", 1768, 770, 1990, 1016),
+      {
+        key: "hello" as CharacterPoseKey,
+        asset: {
+          element: { tag: "hello_diff_size" } as unknown as HTMLImageElement,
+          width: 600,
+          height: 900,
+          hasAlpha: true,
+        },
+        bounds: {
+          minX: 120,
+          maxX: 480,
+          minY: 60,
+          maxY: 860,
+          width: 360,
+          height: 800,
+          centerX: 300,
+        },
+      },
+    ];
+    const mayaCalibrated = calibratePosePackAnchors(mayaEntries, { neutralKey: "neutral" });
+
+    drawCalls.length = 0;
+    renderVideoFrame(fakeCanvas, slotLayout, { background: null, characters: { m05: mayaCalibrated.neutral } });
+    renderVideoFrame(fakeCanvas, slotLayout, { background: null, characters: { m05: mayaCalibrated.surprised } });
+    renderVideoFrame(fakeCanvas, slotLayout, { background: null, characters: { m05: mayaCalibrated.thinking } });
+    renderVideoFrame(fakeCanvas, slotLayout, { background: null, characters: { m05: mayaCalibrated.hello } });
+
+    const [dMayaNeutral, dMayaSurprised, dMayaThinking, dMayaMixedHello] = drawCalls;
+    // All three 2048×2048 Maya poses render with identical camera scale & placement
+    expect(dMayaSurprised!.dw).toBeCloseTo(dMayaNeutral!.dw, 5);
+    expect(dMayaThinking!.dw).toBeCloseTo(dMayaNeutral!.dw, 5);
+    expect(dMayaSurprised!.dx).toBeCloseTo(dMayaNeutral!.dx, 5);
+    expect(dMayaThinking!.dy).toBeCloseTo(dMayaNeutral!.dy, 5);
+
+    const mayaScale = dMayaNeutral!.dh / CANVAS;
+    expect((1532 * mayaScale) / (1664 * mayaScale)).toBeCloseTo(1532 / 1664, 5);
+    expect((1768 * mayaScale) / (1664 * mayaScale)).toBeCloseTo(1768 / 1664, 5);
+
+    // Mixed-resolution 600×900 frame safely matches Maya's neutral rendered figure height and floor baseline!
+    const mayaNeutralRenderedVisH = 1664 * mayaScale;
+    const mixedHelloRenderedVisH = dMayaMixedHello!.dh * (800 / 900);
+    expect(mixedHelloRenderedVisH).toBeCloseTo(mayaNeutralRenderedVisH, 3);
+    const mayaFloorY = dMayaNeutral!.dy + dMayaNeutral!.dh * (1990 / 2048);
+    const mixedFloorY = dMayaMixedHello!.dy + dMayaMixedHello!.dh * (860 / 900);
+    expect(mixedFloorY).toBeCloseTo(mayaFloorY, 3);
+  });
+
+  it("never reports a false ready status in checkProject when base PNG is missing and an incomplete pose pack cannot cover listener/pause/fallback beats", async () => {
+    const root = tempRoot();
+    const repo = new ProjectRepository(nodeFs, root);
+    const basePng = makeSyntheticPosePng({ width: 120, height: 200, figureRect: { x: 20, y: 10, w: 80, h: 180 }, color: [200, 100, 100] });
+
+    const proj = await repo.create({
+      name: "ПроверкаБазы",
+      language: "ru",
+      format: "16:9",
+      scriptText: "Майя: Я злюсь!\nМакс: Спокойно.",
+      scriptSource: "paste",
+      characters: [
+        { name: "Майя", file: { name: "maya.png", bytes: basePng } },
+        { name: "Макс", file: { name: "max.png", bytes: basePng } },
+      ],
+    });
+    const pcMaya = proj.data.characters[0]!;
+    const pcMax = proj.data.characters[1]!;
+
+    const b = new AnalysisBuilder("ru");
+    const acMaya = b.character("Майя");
+    acMaya.imageCharacterId = pcMaya.id;
+    const acMax = b.character("Макс");
+    acMax.imageCharacterId = pcMax.id;
+    b.setLocation("Класс");
+    b.line({ kind: "dialogue", speakerId: acMaya.id, text: "Я злюсь!", emotion: "angry", origin: "rule" });
+    b.line({ kind: "dialogue", speakerId: acMax.id, text: "Спокойно.", emotion: "neutral", origin: "rule" });
+    await repo.saveAnalysis(proj.dir, b.build({ method: "rules-a", scriptSha256: proj.data.script.textSha256, now: "2026-12-26T00:00:00Z" }));
+
+    // Import an incomplete pose pack for Maya WITHOUT `neutral.png` (only `angry.png` and `speaking.png`),
+    // then delete Maya's base original PNG on disk!
+    await repo.setCharacterPosePack(proj.dir, pcMaya.id, {
+      folderName: "MayaPartial",
+      files: [
+        { name: "angry.png", bytes: basePng },
+        { name: "speaking.png", bytes: basePng },
+      ],
+    });
+    await unlink(join(proj.dir, pcMaya.image.file));
+
+    const dataWithoutNeutral = (await repo.load(proj.dir)).data;
+    // Maya needs `neutral` during the pause after line 1 AND while listening to Max on line 2 -> falls back to missing base PNG -> MUST report broken!
+    const checkBroken = await checkProject(repo, nodeFs, proj.dir, dataWithoutNeutral);
+    expect(checkBroken.broken).toEqual(["Майя"]);
+
+    // Once `neutral.png` is present in Maya's pose pack, every speaking, pause, and listener beat for Maya resolves to an existing pose PNG on disk
+    const neutralPng = makeSyntheticPosePng({ width: 120, height: 200, figureRect: { x: 25, y: 10, w: 70, h: 180 }, color: [100, 200, 120] });
+    await repo.setCharacterPosePack(proj.dir, pcMaya.id, {
+      folderName: "MayaCompleteForScene",
+      files: [
+        { name: "neutral.png", bytes: neutralPng },
+        { name: "angry.png", bytes: basePng },
+      ],
+    });
+    const dataWithNeutral = (await repo.load(proj.dir)).data;
+    const checkCovered = await checkProject(repo, nodeFs, proj.dir, dataWithNeutral);
+    expect(checkCovered.broken).toEqual([]);
   });
 
   it("persists pose copies inside project, round-trips across reload, never substitutes other characters, shares selection across preview, full MP4, and Shorts, and updates export freshness", async () => {

@@ -106,6 +106,16 @@ export function resolveSceneBeatCharacters(opts: {
       });
       if (chosenPoseKey && poseMap[chosenPoseKey]) {
         chosenAsset = poseMap[chosenPoseKey];
+      } else if (!chosenPoseKey && chosenAsset && chosenAsset.hasAlpha) {
+        // If a fallback base image shares the exact same canvas resolution as the character's pose pack,
+        // adopt the pack's uniform poseAnchor so falling back to the base PNG on a missing emotion/neutral
+        // pose keeps the exact same camera zoom, feet baseline, and center!
+        const sameCanvasRef = CHARACTER_POSE_KEYS.map((k) => poseMap[k]).find(
+          (a) => a && a.poseAnchor && a.width === chosenAsset!.width && a.height === chosenAsset!.height,
+        );
+        if (sameCanvasRef?.poseAnchor) {
+          chosenAsset = { ...chosenAsset, poseAnchor: sameCanvasRef.poseAnchor };
+        }
       }
     }
 

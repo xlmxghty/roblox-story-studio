@@ -13,12 +13,21 @@ export interface AlphaBounds {
 }
 
 export interface PoseAnchor {
-  /** Normalized horizontal body center (0..1 of image width) so poses with asymmetric arms stay centered. */
+  /** Normalized horizontal body center (0..1 of image width) so poses stay centered in the slot. */
   normCenterX: number;
   /** Normalized feet baseline Y (0..1 of image height) so feet rest on the exact same floor line across poses. */
   normFootY: number;
-  /** Normalized vertical visible span (visibleHeight / imageHeight) so figure height never jumps across crops. */
-  normHeightSpan: number;
+  /**
+   * Reference visible height span (0..1 of image height) used to convert slot height into pixel scale:
+   * - For same-canvas pose libraries (e.g. 2048×2048), ALL poses in the character's pack share ONE pack-wide
+   *   `referenceHeightSpan` (anchored on the pack's max visible span / neutral pose) so every pose renders at
+   *   the exact same camera zoom (`scale`), preserving real height differences (leaning, sitting, raised arms)
+   *   without face/body zoom jumps.
+   * - For mixed-dimension fallback frames, falls back safely to that frame's visible height span.
+   */
+  referenceHeightSpan: number;
+  /** Optional pack-wide maximum normalized visible width (`max(bounds.width / width)`) for uniform horizontal clamping. */
+  referenceWidthSpan?: number;
 }
 
 export interface LoadedImageAsset {
@@ -133,10 +142,149 @@ export function buildPoseAnchor(
   height: number,
 ): PoseAnchor | undefined {
   if (!bounds || width <= 0 || height <= 0) return undefined;
-  const normHeightSpan = Math.max(0.25, Math.min(1, bounds.height / height));
+  const referenceHeightSpan = Math.max(0.25, Math.min(1, bounds.height / height));
+  const referenceWidthSpan = Math.max(0.15, Math.min(1, bounds.width / width));
   const normFootY = Math.max(0.4, Math.min(1, bounds.maxY / height));
   const normCenterX = Math.max(0.15, Math.min(0.85, bounds.centerX / width));
-  return { normCenterX, normFootY, normHeightSpan };
+  return { normCenterX, normFootY, referenceHeightSpan, referenceWidthSpan };
+}
+
+/**
+ * Calibrates a character's pose pack (plus optional base fallback asset) so same-canvas pose libraries
+ * (e.g. all 2048×2048 PNGs at the same camera zoom) use ONE shared scale, shared horizontal center, and
+ * shared floor baseline across the entire pack — preserving natural pose height differences (leaning,
+ * sitting, raised arms) without zooming the face or body between lines!
+ *
+ * When a pack mixes different canvas resolutions/framings, poses sharing the primary canvas resolution
+ * still share a single uniform scale while differently-sized fallback images keep their safe per-frame
+ * visible-height calibration so they match the pack's neutral figure height smoothly.
+ */
+export function calibratePosePackAnchors<K extends string>(
+  entries: ReadonlyArray<{
+    key: K;
+    asset: LoadedImageAsset;
+    bounds: AlphaBounds | null;
+  }>,
+  opts?: { neutralKey?: K; speakingKey?: K },
+): Record<K, LoadedImageAsset> {
+  const result = {} as Record<K, LoadedImageAsset>;
+  if (entries.length === 0) return result;
+
+  // Group entries by exact canvas dimensions (`width x height`) to detect the pack's primary shared canvas.
+  const dimGroups = new Map<string, typeof entries[number][]>();
+  for (const entry of entries) {
+    const k = `${entry.asset.width}x${entry.asset.height}`;
+    const list = dimGroups.get(k) ?? [];
+    list.push(entry);
+    dimGroups.set(k, list);
+  }
+
+  let primaryDimKey = "";
+  let primaryGroup: typeof entries[number][] = [];
+  for (const [k, group] of dimGroups) {
+    const hasNeutral = opts?.neutralKey ? group.some((g) => g.key === opts.neutralKey) : false;
+    const bestHasNeutral = opts?.neutralKey ? primaryGroup.some((g) => g.key === opts.neutralKey) : false;
+    if (
+      group.length > primaryGroup.length ||
+      (group.length === primaryGroup.length && hasNeutral && !bestHasNeutral)
+    ) {
+      primaryDimKey = k;
+      primaryGroup = group;
+    }
+  }
+
+  const primaryMeasured = primaryGroup.filter(
+    (e): e is typeof entries[number] & { bounds: AlphaBounds } =>
+      Boolean(e.bounds && e.asset.width > 0 && e.asset.height > 0),
+  );
+
+  // Compute pack-wide shared calibration for the primary canvas group (when >= 1 measured pose exists):
+  let sharedRefHeightSpan: number | null = null;
+  let sharedRefWidthSpan: number | null = null;
+  let sharedNormFootY: number | null = null;
+  let sharedNormCenterX: number | null = null;
+  let neutralPhysicalRatio: number | null = null; // neutral visible height relative to sharedRefHeightSpan
+
+  if (primaryMeasured.length > 0) {
+    const w = primaryMeasured[0]!.asset.width;
+    const h = primaryMeasured[0]!.asset.height;
+
+    const maxVisibleH = Math.max(...primaryMeasured.map((e) => e.bounds.height));
+    const maxVisibleW = Math.max(...primaryMeasured.map((e) => e.bounds.width));
+
+    const neutralEntry =
+      (opts?.neutralKey ? primaryMeasured.find((e) => e.key === opts.neutralKey) : undefined) ??
+      (opts?.speakingKey ? primaryMeasured.find((e) => e.key === opts.speakingKey) : undefined) ??
+      primaryMeasured[0]!;
+
+    // Use max visible height across the same-canvas pack so tall gestures (e.g. raised hands / thinking / angry)
+    // never clip above the slot while neutral and every other pose share the exact same pixel scale!
+    const rawRefH = Math.max(maxVisibleH / h, neutralEntry.bounds.height / h);
+    sharedRefHeightSpan = Math.max(0.25, Math.min(1, rawRefH));
+    sharedRefWidthSpan = Math.max(0.15, Math.min(1, maxVisibleW / w));
+    neutralPhysicalRatio = (neutralEntry.bounds.height / h) / sharedRefHeightSpan;
+
+    // Anchor floor line and horizontal center to `neutral` (or median of pack if neutral is absent) so the
+    // character stands on one fixed studio mark on the canvas without horizontal drift when leaning/pointing.
+    const hasExplicitNeutral = opts?.neutralKey
+      ? primaryMeasured.some((e) => e.key === opts.neutralKey)
+      : false;
+    if (hasExplicitNeutral) {
+      sharedNormFootY = Math.max(0.4, Math.min(1, neutralEntry.bounds.maxY / h));
+      sharedNormCenterX = Math.max(0.15, Math.min(0.85, neutralEntry.bounds.centerX / w));
+    } else {
+      const sortedFoot = primaryMeasured.map((e) => e.bounds.maxY / h).sort((a, b) => a - b);
+      const sortedCx = primaryMeasured.map((e) => e.bounds.centerX / w).sort((a, b) => a - b);
+      const mid = Math.floor(sortedFoot.length / 2);
+      sharedNormFootY = Math.max(0.4, Math.min(1, sortedFoot[mid]!));
+      sharedNormCenterX = Math.max(0.15, Math.min(0.85, sortedCx[mid]!));
+    }
+  }
+
+  for (const entry of entries) {
+    const { key, asset, bounds } = entry;
+    if (!asset.hasAlpha || !bounds || asset.width <= 0 || asset.height <= 0) {
+      result[key] = asset;
+      continue;
+    }
+    const dimKey = `${asset.width}x${asset.height}`;
+    if (
+      dimKey === primaryDimKey &&
+      sharedRefHeightSpan !== null &&
+      sharedRefWidthSpan !== null &&
+      sharedNormFootY !== null &&
+      sharedNormCenterX !== null
+    ) {
+      result[key] = {
+        ...asset,
+        poseAnchor: {
+          normCenterX: sharedNormCenterX,
+          normFootY: sharedNormFootY,
+          referenceHeightSpan: sharedRefHeightSpan,
+          referenceWidthSpan: sharedRefWidthSpan,
+        },
+      };
+    } else {
+      // Different canvas dimensions / framing fallback: scale this frame's visible silhouette to match
+      // the primary neutral figure's rendered height (if known), or fill the standard 94% slot height safely.
+      const ownSpan = Math.max(0.25, Math.min(1, bounds.height / asset.height));
+      const adjustedRefSpan =
+        neutralPhysicalRatio && neutralPhysicalRatio > 0
+          ? Math.max(0.25, Math.min(1.35, ownSpan / neutralPhysicalRatio))
+          : ownSpan;
+      result[key] = {
+        ...asset,
+        poseAnchor: {
+          normCenterX: Math.max(0.15, Math.min(0.85, bounds.centerX / asset.width)),
+          normFootY: Math.max(0.4, Math.min(1, bounds.maxY / asset.height)),
+          referenceHeightSpan: adjustedRefSpan,
+          referenceWidthSpan: Math.max(0.15, Math.min(1, bounds.width / asset.width)),
+        },
+      };
+    }
+  }
+
+  return result;
 }
 /**
  * Inspects an already-loaded image via a small offscreen canvas to determine whether it contains
@@ -260,15 +408,16 @@ function drawCharacterSlot(
       ctx.shadowOffsetY = 10;
 
       if (asset.poseAnchor) {
-        // Multi-pose pack alignment: scale consistently by visible character height (so tight-cropped and
-        // padded-canvas PNGs render at identical figure height) and pin feet + body center inside the slot.
+        // Multi-pose pack alignment:
+        // Uses `referenceHeightSpan` + `referenceWidthSpan` (uniform across all same-canvas poses in a pack!)
+        // so `scale` is 100% identical across every pose of the character on that canvas — zero face/body zoom
+        // jumps, natural pose height differences preserved, and feet/center pinned cleanly in the slot.
         const anchor = asset.poseAnchor;
-        const targetVisibleH = box.height * 0.94;
-        let scale = targetVisibleH / (asset.height * anchor.normHeightSpan);
-        // Clamp only if the full non-transparent extent would exceed 1.32× slot width to prevent extreme clipping
-        const maxAllowedScale = (box.width * 1.28) / asset.width;
-        if (scale * asset.width > box.width * 1.28 && anchor.normHeightSpan > 0.85) {
-          scale = Math.min(scale, maxAllowedScale);
+        const targetRefH = box.height * 0.94;
+        let scale = targetRefH / (asset.height * anchor.referenceHeightSpan);
+        const refWidthPx = asset.width * (anchor.referenceWidthSpan ?? 1);
+        if (scale * refWidthPx > box.width * 1.28) {
+          scale = (box.width * 1.28) / refWidthPx;
         }
         const drawW = asset.width * scale;
         const drawH = asset.height * scale;

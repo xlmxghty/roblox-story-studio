@@ -4,6 +4,7 @@ import { inspectLineAudioStatus } from "./audio/cache";
 import { createDefaultAudioManifest } from "./audio/engine";
 import { inspectBackgroundStatus } from "./backgrounds/engine";
 import { join, readText, type FileSystem } from "./fs";
+import { CHARACTER_POSE_KEYS, resolveCharacterPoseKey, type CharacterPoseKey } from "./poses";
 import { slugify, type ProjectRepository } from "./repository";
 import type { ProjectData } from "./types";
 import { fields, readBook } from "./youtube";
@@ -42,15 +43,52 @@ export async function checkProject(repo: ProjectRepository, fs: FileSystem, dir:
       unlinked.push(actor.name);
       continue;
     }
-    const poseFiles = Object.values(avatar.posePack?.poses ?? {}).filter((img): img is NonNullable<typeof img> => Boolean(img));
-    let hasValidPose = false;
-    for (const pf of poseFiles) {
-      if (await exists(pf.file)) {
-        hasValidPose = true;
-        break;
+    const hasBaseImage = Boolean((avatar.cutout && await exists(avatar.cutout.file)) || await exists(avatar.image.file));
+    if (hasBaseImage) continue;
+
+    // Base cutout + original image are both missing on disk!
+    // An incomplete pose pack MUST NOT mask a missing base PNG unless EVERY beat where this actor appears
+    // (speaking lines, silent pauses after lines, and listener beats in shared scenes) resolves to an
+    // existing pose file on disk without needing fallback to the missing base PNG!
+    const existingPoses = new Set<CharacterPoseKey>();
+    for (const k of CHARACTER_POSE_KEYS) {
+      const pf = avatar.posePack?.poses[k];
+      if (pf && await exists(pf.file)) existingPoses.add(k);
+    }
+    if (existingPoses.size === 0) {
+      broken.push(actor.name);
+      continue;
+    }
+
+    const isPoseReady = (k: CharacterPoseKey) => existingPoses.has(k);
+    const lineById = new Map((analysis?.lines ?? []).map(l => [l.id, l]));
+    let needsMissingBaseFallback = false;
+
+    for (let si = 0; si < scenes.length && !needsMissingBaseFallback; si++) {
+      const sc = scenes[si]!;
+      const sceneLines = sc.lineIds.map(id => lineById.get(id)).filter((l): l is NonNullable<typeof l> => Boolean(l && l.included));
+      const actorInScene = sceneLines.some(l => l.speakerId === actor.id);
+      if (!actorInScene) continue;
+
+      for (let li = 0; li < sceneLines.length; li++) {
+        const ln = sceneLines[li]!;
+        const isSpeaking = ln.speakerId === actor.id;
+        if (!resolveCharacterPoseKey(avatar, { isSpeaking, emotion: isSpeaking ? ln.emotion : null, isPoseReady })) {
+          needsMissingBaseFallback = true;
+          break;
+        }
+        const isVeryLastLine = si === scenes.length - 1 && li === sceneLines.length - 1;
+        if (!isVeryLastLine) {
+          // Silent pause beat after line resolves with isSpeaking = false (requires neutral or fixedPose)
+          if (!resolveCharacterPoseKey(avatar, { isSpeaking: false, emotion: null, isPoseReady })) {
+            needsMissingBaseFallback = true;
+            break;
+          }
+        }
       }
     }
-    if (!hasValidPose && !(avatar.cutout && await exists(avatar.cutout.file)) && !await exists(avatar.image.file)) {
+
+    if (needsMissingBaseFallback) {
       broken.push(actor.name);
     }
   }

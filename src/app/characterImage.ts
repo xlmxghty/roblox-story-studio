@@ -4,8 +4,10 @@ import type { ProjectRepository } from "../core/repository";
 import { sha256Hex } from "../core/hash";
 import {
   buildPoseAnchor,
+  calibratePosePackAnchors,
   detectImageHasAlpha,
   measureImageAlphaBounds,
+  type AlphaBounds,
   type LoadedImageAsset,
 } from "../core/video/compositor";
 import type { CharacterPoseAssetMap } from "../core/video/characterPoses";
@@ -94,8 +96,7 @@ async function decodeValidatedProjectPose(
   dir: string,
   meta: CharacterImage,
   decode: typeof loadHtmlImageFromBytes,
-  withPoseAnchor: boolean,
-): Promise<DecodedImageHandle | null> {
+): Promise<{ handle: DecodedImageHandle; bounds: AlphaBounds | null } | null> {
   if (!/^[a-f0-9]{64}$/.test(meta.sha256) || meta.file !== `characters/poses/${meta.sha256}.png`) {
     return null;
   }
@@ -107,22 +108,20 @@ async function decodeValidatedProjectPose(
       handle.revoke();
       return null;
     }
-    if (withPoseAnchor && !handle.asset.poseAnchor) {
-      const bounds = measureImageAlphaBounds(handle.asset.element, handle.asset.width, handle.asset.height);
-      const anchor = buildPoseAnchor(bounds, handle.asset.width, handle.asset.height);
-      if (anchor) {
-        handle.asset = { ...handle.asset, poseAnchor: anchor };
-      }
-    }
-    return handle;
+    const bounds = measureImageAlphaBounds(handle.asset.element, handle.asset.width, handle.asset.height);
+    return { handle, bounds };
   } catch {
     return null;
   }
 }
 
 /**
- * Loads and validates all available transparent PNG poses for a character from `characters/poses/<sha256>.png`.
- * Invalid, missing, checksum-mismatched, or non-transparent files are skipped cleanly so fallback works safely.
+ * Loads, validates, and uniformly calibrates all available transparent PNG poses for a character from
+ * `characters/poses/<sha256>.png`.
+ *
+ * Same-canvas pose packs receive ONE shared pack-wide scale (`referenceHeightSpan` / `referenceWidthSpan`),
+ * floor baseline, and horizontal center so face/body zoom never jumps across poses while real pose height
+ * differences (leaning, sitting, raised arms) are preserved! Differently-sized frames use a safe per-frame fallback.
  */
 export async function loadCharacterPosePackAssets(
   repo: ProjectRepository,
@@ -133,22 +132,35 @@ export async function loadCharacterPosePackAssets(
   const pack = character.posePack;
   if (!pack) return { poses: {}, revokeAll: () => {} };
 
-  const poses: CharacterPoseAssetMap = {};
+  const rawEntries: { key: CharacterPoseKey; asset: LoadedImageAsset; bounds: AlphaBounds | null }[] = [];
   const revokers: (() => void)[] = [];
 
-  await Promise.all(
+  const decodedList = await Promise.all(
     CHARACTER_POSE_KEYS.map(async (key: CharacterPoseKey) => {
       const meta = pack.poses[key];
-      if (!meta) return;
-      const handle = await decodeValidatedProjectPose(repo, dir, meta, decode, true);
-      if (!handle) return;
-      poses[key] = handle.asset;
-      revokers.push(handle.revoke);
+      if (!meta) return null;
+      const res = await decodeValidatedProjectPose(repo, dir, meta, decode);
+      if (!res) return null;
+      return { key, handle: res.handle, bounds: res.bounds };
     }),
   );
 
-  // If the character also has a base cutout/original transparent PNG used as fallback when an emotion
-  // or neutral pose is missing from an incomplete pack, callers can optionally align it too.
+  for (const item of decodedList) {
+    if (!item) continue;
+    rawEntries.push({ key: item.key, asset: item.handle.asset, bounds: item.bounds });
+    revokers.push(item.handle.revoke);
+  }
+
+  const calibrated = calibratePosePackAnchors(rawEntries, {
+    neutralKey: "neutral",
+    speakingKey: "speaking",
+  });
+
+  const poses: CharacterPoseAssetMap = {};
+  for (const key of CHARACTER_POSE_KEYS) {
+    if (calibrated[key]) poses[key] = calibrated[key];
+  }
+
   return {
     poses,
     revokeAll: () => {

@@ -218,8 +218,15 @@ export function VideoTab(props: {
 
         const initialCharAlpha: Record<string, boolean> = {};
         for (const ch of charactersRef.current) {
-          const hasPoses = Boolean(ch.posePack && Object.keys(ch.posePack.poses).length > 0);
-          if (!hasPoses && !ch.cutout && ch.image.mime === "image/jpeg") {
+          const pack = ch.posePack;
+          // Only mark opaque base JPEG as pre-solved by posePack when `neutral` (or `fixedPose`) is present,
+          // because listener/pause beats fall back to the base JPEG whenever `neutral` is absent!
+          const packCoversEveryBeat = Boolean(
+            pack &&
+              ((pack.fixedPose && pack.poses[pack.fixedPose]) ||
+                pack.poses.neutral),
+          );
+          if (!packCoversEveryBeat && !ch.cutout && ch.image.mime === "image/jpeg") {
             initialCharAlpha[ch.id] = false;
           }
         }
@@ -301,7 +308,11 @@ export function VideoTab(props: {
             }
             revokers.push(packHandle.revokeAll);
             setCharPoseAssets((prev) => ({ ...prev, [ch.id]: packHandle.poses }));
-            if (Object.keys(packHandle.poses).length > 0) {
+            const coversEveryBeat = Boolean(
+              (ch.posePack?.fixedPose && packHandle.poses[ch.posePack.fixedPose]) ||
+                packHandle.poses.neutral,
+            );
+            if (coversEveryBeat) {
               setCharHasAlpha((prev) => ({ ...prev, [ch.id]: true }));
             }
           })
@@ -525,7 +536,11 @@ export function VideoTab(props: {
               .then((packHandle) => {
                 tempRevokers.push(packHandle.revokeAll);
                 resolvedCharPoseAssets[ch.id] = packHandle.poses;
-                if (Object.keys(packHandle.poses).length > 0) {
+                const coversEveryBeat = Boolean(
+                  (ch.posePack?.fixedPose && packHandle.poses[ch.posePack.fixedPose]) ||
+                    packHandle.poses.neutral,
+                );
+                if (coversEveryBeat) {
                   resolvedCharHasAlpha[ch.id] = true;
                 }
               })
