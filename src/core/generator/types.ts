@@ -115,6 +115,7 @@ export type GenerationStatus = "planned" | "in_progress" | "completed" | "failed
 
 /** Persisted in script/story-bible.json alongside script/analysis.json to allow checkpoint/resume and scene rewrites. */
 export interface StoryBibleState {
+  provider?: "chatgpt" | "gemini";
   version: 1;
   bible: StoryBible;
   model: string;

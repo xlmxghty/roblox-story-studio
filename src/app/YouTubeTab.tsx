@@ -1,5 +1,5 @@
+import { textClient } from "../platform/text";
 import { useEffect, useRef, useState } from "react";
-import { DEFAULT_GEMINI_MODEL } from "../core/analysis/gemini";
 import { AI_STUDIO_FALLBACK_URL, buildAiStudioUrl } from "../core/backgrounds/engine";
 import { join, readText, writeBytesAtomic } from "../core/fs";
 import type { StoryBible } from "../core/generator/types";
@@ -13,6 +13,7 @@ const writes = new Map<string, Promise<void>>();
 
 export function YouTubeTab({ dir, data, script, bible, active }: Props) {
   const { platform, uiLang, err } = useApp();
+  const client = textClient(platform, () => !!!mounted.current);
   const l = (en: string, ru: string) => uiLang === "ru" ? ru : en;
   const labels = { title: l("Title", "Название"), description: l("Description", "Описание"),
     tags: l("Tags · comma separated", "Теги через запятую"), thumbnail: l("Thumbnail prompt", "Промпт для превью") };
@@ -72,8 +73,8 @@ export function YouTubeTab({ dir, data, script, bible, active }: Props) {
     setBusy(true);
     report("");
     try {
-      const model = platform.settings.get("geminiModel")?.trim() || DEFAULT_GEMINI_MODEL;
-      const raw = await platform.gemini.generate(publicationRequest(model, format, draft!.language,
+      const model = client.model;
+      const raw = await client.transport.generate(publicationRequest(model, format, draft!.language,
         hero?.name || bible?.characters[0]?.name || "", script, bible));
       const result = parsePublication(raw);
       if (!mounted.current) return;
@@ -113,8 +114,8 @@ export function YouTubeTab({ dir, data, script, bible, active }: Props) {
         <option value="en">English</option><option value="ru">Русский</option>
       </select>
     </div>
-    <p className="muted">{l("Gemini uses the opening, concept and character names. Review for spoilers before publishing. Nothing is posted.",
-      "Gemini использует начало сценария, концепцию и имена героев. Проверьте текст на спойлеры. Публикации нет.")}</p>
+    <p className="muted">{l("The text provider uses the opening, concept and character names. Review for spoilers before publishing. Nothing is posted.",
+      "Текстовая модель использует начало сценария, концепцию и имена героев. Проверьте текст на спойлеры. Публикации нет.")}</p>
     <div className="row">
       {hero && url && <img src={url} alt={hero.name} width="64" height="76" style={{ objectFit: "contain" }} />}
       {hero ? <>
@@ -125,7 +126,7 @@ export function YouTubeTab({ dir, data, script, bible, active }: Props) {
           {l("Show reference in Finder", "Показать референс в Finder")}</button>
       </> : <span>{l("Add a reference in Characters.", "Добавьте референс в разделе персонажей.")}</span>}
       <button className="btn primary" disabled={busy || !script.trim()} onClick={generate}>
-        {busy ? "Gemini…" : l("Generate with Gemini", "Создать с Gemini")}</button>
+        {busy ? "…" : client.chat ? l("Generate with ChatGPT","Создать с ChatGPT") : l("Generate with Gemini", "Создать с Gemini")}</button>
     </div>
     {!script.trim() && <p>{l("Add a script first.", "Сначала добавьте сценарий.")}</p>}
     {message && <p role="status">{message}</p>}

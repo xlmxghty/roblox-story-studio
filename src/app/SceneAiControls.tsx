@@ -1,5 +1,6 @@
+import { textClient } from "../platform/text";
 import { useEffect, useRef, useState } from "react";
-import { AnalysisCancelled, DEFAULT_GEMINI_MODEL } from "../core/analysis/gemini";
+import { AnalysisCancelled } from "../core/analysis/gemini";
 import type { Scene } from "../core/analysis/scenes";
 import type { Analysis } from "../core/analysis/types";
 import {
@@ -42,6 +43,7 @@ export function SceneAiControls(props: {
   onApplied: (res: RewriteResult, updatedProject: ProjectData) => void;
 }) {
   const { repo, platform, t, err } = useApp();
+  const client = textClient(platform, () => !!abortRef.current?.signal.aborted);
   const { dir, data, analysis, scenes, pendingLineRequest, onClearLineRequest, onApplied } = props;
 
   const [action, setAction] = useState<AiActionKind>("scene");
@@ -109,13 +111,15 @@ export function SceneAiControls(props: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingLineRequest]);
 
-  const model = platform.settings.get("geminiModel")?.trim() || bibleState?.model || DEFAULT_GEMINI_MODEL;
+  const model = client.model;
 
   async function persistAndNotify(res: RewriteResult) {
     if (!res.changed) {
       setStatusMsg(t("aiNoUnmodifiedLines"));
       return;
     }
+    res.state.provider = res.analysis.provider = client.provider;
+    res.state.model = res.analysis.model = model;
     const updatedProject = await repo.saveGeneratedSnapshot(dir, res.scriptText, res.analysis, res.state, {
       preserveScriptSource: data.script.source !== "generated",
     });
@@ -127,9 +131,9 @@ export function SceneAiControls(props: {
   async function runGuarded(fn: (signal: AbortSignal) => Promise<RewriteResult>) {
     setErrorMsg(null);
     setStatusMsg(null);
-    const hasKey = await platform.secrets.has("gemini_api_key").catch(() => false);
+    const hasKey = await client.ready().catch(() => false);
     if (!hasKey) {
-      setErrorMsg(t("genNoKeyNotice"));
+      setErrorMsg((client.chat ? t("chatSetup") : t("genNoKeyNotice")));
       return;
     }
     const ctrl = new AbortController();
@@ -155,7 +159,7 @@ export function SceneAiControls(props: {
         instruction: customInstruction ?? instruction,
         bibleState: currentBible,
         confirmMode: mode,
-        transport: platform.gemini,
+        transport: client.transport,
         model,
         signal,
       }),
@@ -171,7 +175,7 @@ export function SceneAiControls(props: {
         instruction: customInstruction ?? instruction,
         bibleState: currentBible,
         confirmMode: mode,
-        transport: platform.gemini,
+        transport: client.transport,
         model,
         signal,
       }),
@@ -187,7 +191,7 @@ export function SceneAiControls(props: {
         instruction: lineInstruction,
         bibleState: currentBible,
         confirmReplace,
-        transport: platform.gemini,
+        transport: client.transport,
         model,
         signal,
       }),
@@ -208,7 +212,7 @@ export function SceneAiControls(props: {
           sceneCount: addScenes,
           instruction,
           bibleState: currentBible,
-          transport: platform.gemini,
+          transport: client.transport,
           model,
           signal,
         }),

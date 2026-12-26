@@ -47,6 +47,7 @@ export interface GeminiRequest {
 
 /** The real implementation lives in Rust (the API key never reaches the web view). */
 export interface GeminiTransport {
+  provider?: "chatgpt" | "gemini";
   generate(req: GeminiRequest): Promise<string>;
 }
 

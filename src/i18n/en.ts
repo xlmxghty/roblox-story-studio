@@ -41,6 +41,8 @@ export const en = {
   scriptRequired: "Add the story text (paste or import).",
 
   back: "Projects",
+  chatSetup: "Choose a sharing-enabled ChatGPT account and model in Settings.",
+  providerMismatch: "Select the original provider and model in Settings to resume.",
   guideMode: "Step by step",
   guideNext: "Next",
   tabScript: "Script",

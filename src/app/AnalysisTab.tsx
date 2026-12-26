@@ -1,6 +1,7 @@
+import { textClient } from "../platform/text";
 import { loadProfiles } from "./VoiceProfiles";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { DEFAULT_GEMINI_MODEL, analyzeWithGemini } from "../core/analysis/gemini";
+import { analyzeWithGemini } from "../core/analysis/gemini";
 import { analyzeLocal, type ScriptFormat } from "../core/analysis/local";
 import { buildScenes, reviewCount, totalDuration } from "../core/analysis/scenes";
 import { EMOTIONS, newId, type Analysis, type AnalysisLine, type Emotion, type ReviewReason } from "../core/analysis/types";
@@ -30,6 +31,7 @@ export function AnalysisTab(props: {
   onScriptText?: (text: string) => void;
 }) {
   const { repo, platform, t, err, confirm } = useApp();
+  const client = textClient(platform, () => !!cancel.current);
   const { dir, data } = props;
   const [profiles] = useState(() => loadProfiles(platform.settings) ?? []);
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
@@ -50,7 +52,7 @@ export function AnalysisTab(props: {
 
   useEffect(() => {
     let alive = true;
-    void platform.secrets.has("gemini_api_key").then((v) => alive && setHasKey(v)).catch(() => alive && setHasKey(false));
+    void client.ready().then((v) => alive && setHasKey(v)).catch(() => alive && setHasKey(false));
     repo
       .loadAnalysis(dir)
       .then((a) => {
@@ -124,13 +126,14 @@ export function AnalysisTab(props: {
           ? analyzeLocal({ ...common, format: format === "auto" ? undefined : format })
           : await analyzeWithGemini({
               ...common,
-              model: platform.settings.get("geminiModel")?.trim() || DEFAULT_GEMINI_MODEL,
-              transport: props.brief ? { generate: req => platform.gemini.generate({
+              model: client.model,
+              transport: props.brief ? { generate: req => client.transport.generate({
                 ...req, prompt: req.prompt + "\nContext for emotion and intonation only. Preserve every source line exactly.\n" + props.brief,
-              }) } : platform.gemini,
+              }) } : client.transport,
               onProgress: (done, total) => setProgress({ done, total }),
               isCancelled: () => cancel.current,
             });
+      if (kind === "gemini") result.provider = client.provider;
       dirty.current = false;
       const saved = await repo.saveAnalysis(dir, structuredClone(result));
       props.onData(saved);
@@ -156,7 +159,7 @@ export function AnalysisTab(props: {
       ? t("methodRulesA")
       : analysis.method === "rules-b"
         ? t("methodRulesB")
-        : t("methodGemini", { model: analysis.model ?? "" })
+        : analysis.provider === "chatgpt" ? "ChatGPT · " + analysis.model : t("methodGemini", { model: analysis.model ?? "" })
     : "";
 
   const shown = (analysis?.lines ?? []).filter((l) => (filter === "review" ? l.needsReview : filter === "spoken" ? l.included : true));
@@ -180,8 +183,8 @@ export function AnalysisTab(props: {
           <button className="btn" onClick={() => void run("local")} disabled={busy}>
             {t("analyzeLocal")}
           </button>
-          <button className="btn primary" onClick={() => void run("gemini")} disabled={busy || !hasKey} title={hasKey ? "" : t("geminiNeedsKey")}>
-            {t("analyzeGemini")}
+          <button className="btn primary" onClick={() => void run("gemini")} disabled={busy || !hasKey} title={hasKey ? "" : (client.chat ? t("chatSetup") : t("geminiNeedsKey"))}>
+            {(client.chat ? t("analyzeGemini").replaceAll("Gemini","ChatGPT") : t("analyzeGemini"))}
           </button>
           {busy && (
             <>
@@ -195,7 +198,7 @@ export function AnalysisTab(props: {
           )}
         </div>
         <p className="muted small">{t("localHintB")}</p>
-        <p className="muted small">{hasKey ? t("geminiPrivacy") : t("geminiNeedsKey")}</p>
+        <p className="muted small">{hasKey ? (client.chat ? t("geminiPrivacy").replaceAll("Gemini","ChatGPT") : t("geminiPrivacy")) : (client.chat ? t("chatSetup") : t("geminiNeedsKey"))}</p>
       </div>
 
       {error && (

@@ -1165,6 +1165,7 @@ export function computeChapterAudioStats(
 }
 
 async function buildSyncedLongStorySnapshot(opts: {
+  provider?: "gemini" | "chatgpt";
   bible: StoryBible;
   existingAnalysis: Analysis | null;
   existingBibleState?: StoryBibleState | null;
@@ -1207,6 +1208,7 @@ async function buildSyncedLongStorySnapshot(opts: {
   const sha = await sha256Hex(scriptText);
   const analysis: Analysis = {
     ...draft,
+    provider: opts.provider ?? "gemini",
     basedOnScriptSha256: sha,
     createdAt: existingAnalysis?.createdAt ?? ts,
     updatedAt: ts,
@@ -1238,6 +1240,7 @@ async function buildSyncedLongStorySnapshot(opts: {
     version: 1,
     bible,
     model,
+    provider: opts.provider ?? "gemini",
     status: opts.bibleStatus,
     completedScenes,
     rollingSummary: chapterManifest.worldMemory.timelineLog.map(
@@ -1323,6 +1326,7 @@ export async function runChapterProduction(
 
     if (opts.signal?.aborted) {
       const snap = await buildSyncedLongStorySnapshot({
+      provider: opts.transport.provider,
         bible,
         existingAnalysis: currentAnalysis,
         existingBibleState: currentBibleState,
@@ -1482,6 +1486,7 @@ export async function runChapterProduction(
 
       const allDone = manifest.chapters.every((c) => c.status === "completed");
       const snap = await buildSyncedLongStorySnapshot({
+      provider: opts.transport.provider,
         bible,
         existingAnalysis: tempBuilder.build({ method: "gemini-generated", model, scriptSha256: "", now: ts }),
         existingBibleState: currentBibleState,
@@ -1516,6 +1521,7 @@ export async function runChapterProduction(
       manifest = { ...manifest, chapters: updatedChapters, updatedAt: ts };
 
       const snap = await buildSyncedLongStorySnapshot({
+      provider: opts.transport.provider,
         bible,
         existingAnalysis: currentAnalysis,
         existingBibleState: currentBibleState,
@@ -1539,6 +1545,7 @@ export async function runChapterProduction(
   }
 
   const finalSnap = await buildSyncedLongStorySnapshot({
+      provider: opts.transport.provider,
     bible,
     existingAnalysis: currentAnalysis,
     existingBibleState: currentBibleState,
@@ -1752,6 +1759,7 @@ export async function regenerateSingleChapter(
 
   const allDone = nextManifest.chapters.every((c) => c.status === "completed");
   const snap = await buildSyncedLongStorySnapshot({
+      provider: opts.transport.provider,
     bible,
     existingAnalysis: tempBuilder.build({ method: "gemini-generated", model, scriptSha256: "", now: ts }),
     existingBibleState: opts.bibleState,

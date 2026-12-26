@@ -11,6 +11,7 @@
     {
       "identifier": "opener:allow-open-url",
       "allow": [
+        { "url": "https://chatgpt.com/settings/usage" },
         { "url": "https://aistudio.google.com/" },
         { "url": "https://aistudio.google.com/**" },
         { "url": "https://aistudio.google.com/**", "app": "Microsoft Edge" },

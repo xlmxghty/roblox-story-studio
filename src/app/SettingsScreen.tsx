@@ -1,3 +1,4 @@
+import { TextSettings } from "./TextSettings";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DEFAULT_GEMINI_MODEL, testGemini } from "../core/analysis/gemini";
 import {
@@ -556,6 +557,7 @@ export function SettingsScreen() {
       <header className="screen-head">
         <h1>{t("settingsTitle")}</h1>
       </header>
+      <TextSettings />
       <div className="field">
         <span>{t("settingsUiLanguage")}</span>
         <Segmented

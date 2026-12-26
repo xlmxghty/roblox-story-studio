@@ -52,6 +52,7 @@ export interface AnalysisLine {
 }
 
 export interface Analysis {
+  provider?: "chatgpt" | "gemini";
   version: 1;
   method: AnalysisMethod;
   model?: string;

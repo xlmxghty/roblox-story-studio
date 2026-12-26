@@ -332,6 +332,7 @@ export async function generateStoryScript(opts: GenerateScriptOptions): Promise<
     const sha = await sha256Hex(scriptText);
     const analysis: Analysis = {
       ...draft,
+      provider: opts.transport.provider ?? "gemini",
       basedOnScriptSha256: sha,
       createdAt: opts.resumeFrom?.analysis.createdAt ?? ts,
       updatedAt: ts,
@@ -344,6 +345,7 @@ export async function generateStoryScript(opts: GenerateScriptOptions): Promise<
       version: 1,
       bible,
       model,
+      provider: opts.transport.provider ?? "gemini",
       status,
       completedScenes: [...completed].sort((a, b) => a - b),
       rollingSummary: [...rollingSummary],

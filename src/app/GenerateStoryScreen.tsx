@@ -1,7 +1,8 @@
+import { textClient } from "../platform/text";
 import { matchImages } from "../core/analysis/builder";
 import { LanternTemplate, type LanternAvatar, lanternBrief, qualityDefault } from "./LanternTemplate";
 import { useEffect, useRef, useState } from "react";
-import { AnalysisCancelled, DEFAULT_GEMINI_MODEL } from "../core/analysis/gemini";
+import { AnalysisCancelled } from "../core/analysis/gemini";
 import { buildScenes } from "../core/analysis/scenes";
 import type { Analysis } from "../core/analysis/types";
 import {
@@ -77,6 +78,7 @@ export function GenerateStoryScreen(props: {
   onOpenShortsTrailer?: (dir: string) => void;
 }) {
   const { repo, platform, t, err, uiLang } = useApp();
+  const client = textClient(platform, () => !!abortRef.current?.signal.aborted);
   const [step, setStep] = useState<Step>("setup");
   const [hasKey, setHasKey] = useState<boolean | null>(null);
   const [contentMode, setContentMode] = useState<ContentMode>("standard");
@@ -113,8 +115,7 @@ export function GenerateStoryScreen(props: {
 
   useEffect(() => {
     let alive = true;
-    platform.secrets
-      .has("gemini_api_key")
+    client.ready()
       .then((v) => alive && setHasKey(v))
       .catch(() => alive && setHasKey(false));
     repo
@@ -128,7 +129,7 @@ export function GenerateStoryScreen(props: {
   }, [platform, repo]);
 
   const isLongMode = contentMode === "long_20m" || contentMode === "long_40m";
-  const model = platform.settings.get("geminiModel")?.trim() || DEFAULT_GEMINI_MODEL;
+  const model = client.model;
   const targetDurationSec =
     contentMode === "long_40m"
       ? 2400
@@ -187,10 +188,10 @@ export function GenerateStoryScreen(props: {
       setErrorMsg(t("genIdeaRequired"));
       return;
     }
-    const keyOk = await platform.secrets.has("gemini_api_key").catch(() => false);
+    const keyOk = await client.ready().catch(() => false);
     setHasKey(keyOk);
     if (!keyOk) {
-      setErrorMsg(t("genNoKeyNotice"));
+      setErrorMsg((client.chat ? t("chatSetup") : t("genNoKeyNotice")));
       return;
     }
 
@@ -203,13 +204,13 @@ export function GenerateStoryScreen(props: {
         ? await generateLongStoryPlan({
             params,
             mode: contentMode,
-            transport: platform.gemini,
+            transport: client.transport,
             model,
             signal: ctrl.signal,
           })
         : await generateStoryPlan({
             params,
-            transport: platform.gemini,
+            transport: client.transport,
             model,
             signal: ctrl.signal,
           });
@@ -224,13 +225,14 @@ export function GenerateStoryScreen(props: {
   }
 
   async function runScriptGeneration(resume: boolean) {
+    if (resume && client.mismatch(latestState)) return setErrorMsg(t("providerMismatch"));
     if (!bible) return;
     setErrorMsg(null);
 
-    const keyOk = await platform.secrets.has("gemini_api_key").catch(() => false);
+    const keyOk = await client.ready().catch(() => false);
     setHasKey(keyOk);
     if (!keyOk) {
-      setErrorMsg(t("genNoKeyNotice"));
+      setErrorMsg((client.chat ? t("chatSetup") : t("genNoKeyNotice")));
       return;
     }
 
@@ -260,6 +262,7 @@ export function GenerateStoryScreen(props: {
             version: 1,
             bible,
             model,
+            provider: client.provider,
             status: "in_progress",
             completedScenes: [],
             rollingSummary: [],
@@ -277,7 +280,7 @@ export function GenerateStoryScreen(props: {
           chapterManifest: chapMf,
           existingAnalysis: resume ? latestAnalysis : null,
           existingBibleState: resume ? latestState : null,
-          transport: platform.gemini,
+          transport: client.transport,
           model,
           signal: ctrl.signal,
           onChapterComplete: async (snap) => {
@@ -330,6 +333,7 @@ export function GenerateStoryScreen(props: {
           version: 1,
           bible,
           model,
+          provider: client.provider,
           status: "in_progress",
           completedScenes: [],
           rollingSummary: [],
@@ -347,7 +351,7 @@ export function GenerateStoryScreen(props: {
       }
       const result = await generateStoryScript({
         bible,
-        transport: platform.gemini,
+        transport: client.transport,
         model,
         signal: ctrl.signal,
         resumeFrom: resume && latestAnalysis && latestState ? { analysis: latestAnalysis, state: latestState } : undefined,
@@ -466,7 +470,7 @@ export function GenerateStoryScreen(props: {
 
       {hasKey === false && contentMode !== "shorts_trailer" && (
         <div className="notice resume-banner" role="alert">
-          <span>{t("genNoKeyNotice")}</span>
+          <span>{(client.chat ? t("chatSetup") : t("genNoKeyNotice"))}</span>
           <button className="btn primary" onClick={props.onOpenSettings}>
             {t("genOpenSettings")}
           </button>

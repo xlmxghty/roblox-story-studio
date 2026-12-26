@@ -1,7 +1,8 @@
+import { textClient } from "../platform/text";
 import { ProjectCheck } from "./ProjectCheck";
 import { YouTubeTab } from "./YouTubeTab";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AnalysisCancelled, DEFAULT_GEMINI_MODEL } from "../core/analysis/gemini";
+import { AnalysisCancelled } from "../core/analysis/gemini";
 import { EMOTIONS, type Emotion } from "../core/analysis/types";
 import { generateStoryScript } from "../core/generator/engine";
 import type { ChapterManifest } from "../core/chapters/types";
@@ -306,6 +307,7 @@ export function ProjectScreen(props: {
   onOpenSettings?: () => void;
 }) {
   const { repo, platform, t, err, confirm } = useApp();
+  const client = textClient(platform, () => !!resumeAbort.current?.signal.aborted);
   const { dir } = props;
   const [project, setProject] = useState<LoadedProject | null>(null);
   const [data, setData] = useState<ProjectData | null>(null);
@@ -554,14 +556,15 @@ export function ProjectScreen(props: {
 
   async function resumeGeneration() {
     if (!bibleState || !data) return;
+    if (client.mismatch(bibleState)) return setResumeError(t("providerMismatch"));
     setResumeError(null);
     setResumeNeedsKey(false);
     await flush();
 
-    const hasKey = await platform.secrets.has("gemini_api_key").catch(() => false);
+    const hasKey = await client.ready().catch(() => false);
     if (!hasKey) {
       setResumeNeedsKey(true);
-      setResumeError(t("genNoKeyNotice"));
+      setResumeError((client.chat ? t("chatSetup") : t("genNoKeyNotice")));
       return;
     }
 
@@ -581,10 +584,10 @@ export function ProjectScreen(props: {
     resumeAbort.current = ctrl;
     setResuming(true);
     try {
-      const model = platform.settings.get("geminiModel")?.trim() || bibleState.model || DEFAULT_GEMINI_MODEL;
+      const model = client.model;
       await generateStoryScript({
         bible: bibleState.bible,
-        transport: platform.gemini,
+        transport: client.transport,
         model,
         signal: ctrl.signal,
         resumeFrom: hasCompleted && existingAnalysis ? { analysis: existingAnalysis, state: bibleState } : undefined,

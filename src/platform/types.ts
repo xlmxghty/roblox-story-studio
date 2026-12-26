@@ -24,6 +24,7 @@ export interface AppSettings {
 
 /** Everything the UI needs from the host. Tauri in the app, fakes in tests. */
 export interface Platform {
+  siwc?: import("./text").Siwc;
   fs: FileSystem;
   projectsRoot: string;
   /** Open a native file dialog and return the files' contents. Empty array = cancelled. */

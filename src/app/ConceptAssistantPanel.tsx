@@ -1,5 +1,6 @@
+import { textClient } from "../platform/text";
 import { useEffect, useRef, useState } from "react";
-import { AnalysisCancelled, DEFAULT_GEMINI_MODEL, GeminiError } from "../core/analysis/gemini";
+import { AnalysisCancelled, GeminiError } from "../core/analysis/gemini";
 import {
   CONCEPT_SECTION_KEYS,
   expandUserIdea,
@@ -47,6 +48,7 @@ export function ConceptAssistantPanel(props: {
   onApplySections: (concept: StoryConceptDraft, sections: ConceptSectionKey[]) => void;
 }) {
   const { platform, t, err } = useApp();
+  const client = textClient(platform, () => !!abortRef.current?.signal.aborted);
   const { form, hasKey, onOpenSettings, onApplySections } = props;
 
   const [extraWishes, setExtraWishes] = useState("");
@@ -71,7 +73,7 @@ export function ConceptAssistantPanel(props: {
     };
   }, []);
 
-  const model = platform.settings.get("geminiModel")?.trim() || DEFAULT_GEMINI_MODEL;
+  const model = client.model;
   const activeConcept = result?.concepts[selectedConceptIdx] ?? result?.concepts[0] ?? null;
 
   async function runMode(mode: ConceptAssistantMode) {
@@ -88,9 +90,9 @@ export function ConceptAssistantPanel(props: {
       return;
     }
 
-    const keyOk = await platform.secrets.has("gemini_api_key").catch(() => false);
+    const keyOk = await client.ready().catch(() => false);
     if (!keyOk) {
-      setErrorState({ message: t("conceptNoKeyHint"), isNoKey: true });
+      setErrorState({ message: (client.chat ? t("chatSetup") : t("conceptNoKeyHint")), isNoKey: true });
       return;
     }
 
@@ -108,7 +110,7 @@ export function ConceptAssistantPanel(props: {
           durationMin: form.durationMin,
           format: form.format,
           extraWishes: [extraWishes.trim(), props.qualityBrief].filter(Boolean).join("\n") || undefined,
-          transport: platform.gemini,
+          transport: client.transport,
           model,
           signal: ctrl.signal,
         });
@@ -121,7 +123,7 @@ export function ConceptAssistantPanel(props: {
           contentMode: form.contentMode,
           durationMin: form.durationMin,
           format: form.format,
-          transport: platform.gemini,
+          transport: client.transport,
           model,
           signal: ctrl.signal,
         });
@@ -129,7 +131,7 @@ export function ConceptAssistantPanel(props: {
         res = await improveStorySettings({
           form,
           extraWishes: [extraWishes.trim(), props.qualityBrief].filter(Boolean).join("\n") || undefined,
-          transport: platform.gemini,
+          transport: client.transport,
           model,
           signal: ctrl.signal,
         });
@@ -144,7 +146,7 @@ export function ConceptAssistantPanel(props: {
       if (e instanceof GeminiError && e.code === "quota") {
         setErrorState({ message: t("conceptQuotaNotice"), isQuota: true });
       } else if (e instanceof GeminiError && e.code === "no_key") {
-        setErrorState({ message: t("conceptNoKeyHint"), isNoKey: true });
+        setErrorState({ message: (client.chat ? t("chatSetup") : t("conceptNoKeyHint")), isNoKey: true });
       } else {
         setErrorState({ message: err(e) });
       }
@@ -159,9 +161,9 @@ export function ConceptAssistantPanel(props: {
     setErrorState(null);
     setAppliedNotice(null);
 
-    const keyOk = await platform.secrets.has("gemini_api_key").catch(() => false);
+    const keyOk = await client.ready().catch(() => false);
     if (!keyOk) {
-      setErrorState({ message: t("conceptNoKeyHint"), isNoKey: true });
+      setErrorState({ message: (client.chat ? t("chatSetup") : t("conceptNoKeyHint")), isNoKey: true });
       return;
     }
 
@@ -179,7 +181,7 @@ export function ConceptAssistantPanel(props: {
         durationMin: form.durationMin,
         format: form.format,
         instruction: [extraWishes.trim(), props.qualityBrief].filter(Boolean).join("\n") || undefined,
-        transport: platform.gemini,
+        transport: client.transport,
         model,
         signal: ctrl.signal,
       });
@@ -249,7 +251,7 @@ export function ConceptAssistantPanel(props: {
     >
       <div className="row between wrap" style={{ marginBottom: 6 }}>
         <div>
-          <h2 style={{ margin: "0 0 2px", fontSize: 16 }}>{t("conceptTitle")}</h2>
+          <h2 style={{ margin: "0 0 2px", fontSize: 16 }}>{(client.chat ? t("conceptTitle").replaceAll("Gemini","ChatGPT") : t("conceptTitle"))}</h2>
           <p className="muted small" style={{ margin: 0 }}>
             {t("conceptOptionalHint")}
           </p>
@@ -310,7 +312,7 @@ export function ConceptAssistantPanel(props: {
 
       {busy && (
         <p className="small" role="status" style={{ marginTop: 8, marginBottom: 0 }}>
-          {busySection ? t("conceptStatusImprovingSection") : t("conceptStatusGenerating")}
+          {busySection ? (client.chat ? t("conceptStatusImprovingSection").replaceAll("Gemini","ChatGPT") : t("conceptStatusImprovingSection")) : (client.chat ? t("conceptStatusGenerating").replaceAll("Gemini","ChatGPT") : t("conceptStatusGenerating"))}
         </p>
       )}
 

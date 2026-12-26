@@ -1,5 +1,6 @@
+import { textClient } from "../platform/text";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AnalysisCancelled, DEFAULT_GEMINI_MODEL } from "../core/analysis/gemini";
+import { AnalysisCancelled } from "../core/analysis/gemini";
 import type { Analysis } from "../core/analysis/types";
 import type { AudioManifest } from "../core/audio/types";
 import {
@@ -39,6 +40,7 @@ export function ChaptersTab(props: {
   onOpenSettings?: () => void;
 }) {
   const { repo, platform, t, err, confirm } = useApp();
+  const client = textClient(platform, () => !!abortRef.current?.signal.aborted);
   const { dir, data, onProjectUpdated, onVoiceChapter } = props;
 
   const [manifest, setManifest] = useState<ChapterManifest | null>(null);
@@ -118,14 +120,15 @@ export function ChaptersTab(props: {
     [data, analysis, manifest, audioManifest, audioExists],
   );
 
-  const model = platform.settings.get("geminiModel")?.trim() || bibleState?.model || DEFAULT_GEMINI_MODEL;
+  const model = client.model;
 
   async function ensureApiKey(): Promise<boolean> {
+    if (client.mismatch(bibleState)) { setErrorMsg(t("providerMismatch")); return false; }
     setNeedsKey(false);
-    const hasKey = await platform.secrets.has("gemini_api_key").catch(() => false);
+    const hasKey = await client.ready().catch(() => false);
     if (!hasKey) {
       setNeedsKey(true);
-      setErrorMsg(t("genNoKeyNotice"));
+      setErrorMsg((client.chat ? t("chatSetup") : t("genNoKeyNotice")));
       return false;
     }
     return true;
@@ -147,7 +150,7 @@ export function ChaptersTab(props: {
         existingAnalysis: analysis,
         existingBibleState: bibleState,
         audioManifest,
-        transport: platform.gemini,
+        transport: client.transport,
         model,
         signal: ctrl.signal,
         onChapterComplete: async (snap) => {
@@ -205,7 +208,7 @@ export function ChaptersTab(props: {
         analysis,
         bibleState,
         audioManifest,
-        transport: platform.gemini,
+        transport: client.transport,
         model,
         confirmOverwrite,
         signal: ctrl.signal,
