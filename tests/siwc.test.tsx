@@ -3,7 +3,7 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { AppProvider } from "../src/app/context";
 import { SettingsScreen } from "../src/app/SettingsScreen";
-import { textClient, type Siwc } from "../src/platform/text";
+import { siwcError, textClient, type Siwc } from "../src/platform/text";
 import { fakePlatform } from "./helpers/platform";
 import { tempRoot } from "./helpers/nodeFs";
 import type { Platform } from "../src/platform/types";
@@ -69,4 +69,10 @@ it("fails closed on revoked sharing, cancellation and backend failure", async ()
   vi.mocked(siwc.generate).mockRejectedValue({code:"quota",message:"sensitive"});
   await expect(textClient(p).transport.generate(req)).rejects.toThrow("ChatGPT");
   expect(fallback).not.toHaveBeenCalled();
+});
+
+it("shows only classified response types for a 200 stream error", () => {
+  const failure = {code:"unexpected_content_type", step:"stream", status:200, message:"private"};
+  expect(siwcError({...failure, mime:"text/html"})).toContain("unexpected_content_type · stream · HTTP 200 · MIME text/html");
+  expect(siwcError({...failure, mime:"text/html; private"})).not.toContain("private");
 });

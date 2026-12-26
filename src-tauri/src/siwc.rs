@@ -36,11 +36,12 @@ pub struct SiwcError {
     status: Option<u16>,
     request_id: Option<String>,
     param: Option<String>,
+    mime: Option<&'static str>,
     step: Option<&'static str>,
 }
 type Result<T> = std::result::Result<T, SiwcError>;
 fn err(code: &str, message: &str) -> SiwcError {
-    SiwcError { code: code.into(), message: message.into(), status: None, request_id: None, param: None, step: None }
+    SiwcError { code: code.into(), message: message.into(), status: None, request_id: None, param: None, mime: None, step: None }
 }
 fn clock() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
 fn random_bytes<const N: usize>() -> Result<[u8; N]> {
@@ -96,7 +97,7 @@ fn api_error(status: Option<u16>, request_id: Option<String>, v: &Value) -> Siwc
             _ => ("api_error", "OpenAI did not complete the request."),
         }
     };
-    SiwcError { step: None, code: known.0.into(), message: known.1.into(), status, request_id,
+    SiwcError { mime: None, step: None, code: known.0.into(), message: known.1.into(), status, request_id,
         param: diagnostic(v.pointer("/error/param").and_then(Value::as_str)) }
 }
 async fn limited_body(mut r: reqwest::Response) -> Result<Value> {
@@ -534,15 +535,17 @@ pub async fn siwc_models(app: AppHandle, state: State<'_, SiwcState>, account_id
     catalog(&client, &authorized(&r, i)?.access_token).await
 }
 #[derive(Default)]
-struct Sse { pending: Vec<u8>, data: Vec<String>, text: String, completed: bool, bytes: usize }
+struct Sse { after_cr: bool, started: bool, seen_event: bool, pending: Vec<u8>, data: Vec<String>, text: String, completed: bool, bytes: usize }
 impl Sse {
     fn event(&mut self, rid: &Option<String>) -> Result<()> {
         if self.data.is_empty() { return Ok(()); }
         let data = std::mem::take(&mut self.data).join("\n");
         if data == "[DONE]" { return Ok(()); }
-        let v: Value = serde_json::from_str(&data).map_err(|_| err("protocol", "Invalid ChatGPT stream event"))?;
+        let v: Value = serde_json::from_str(&data).map_err(|_| err("malformed_sse", "Invalid ChatGPT stream event"))?;
+        self.seen_event = true;
         match v["type"].as_str() {
-            Some("response.output_text.delta") => self.text.push_str(v["delta"].as_str().ok_or_else(|| err("protocol", "Missing ChatGPT text delta"))?),
+            None => return Err(err("malformed_sse", "Missing event type")),
+            Some("response.output_text.delta") => self.text.push_str(v["delta"].as_str().ok_or_else(|| err("missing_delta", "Missing ChatGPT text delta"))?),
             Some("response.completed") => self.completed = true,
             Some("response.failed") => return Err(api_error(None, rid.clone(), &v["response"])),
             Some("error") => return Err(api_error(None, rid.clone(), &v)),
@@ -552,18 +555,28 @@ impl Sse {
         Ok(())
     }
     fn feed(&mut self, b: &[u8], rid: &Option<String>) -> Result<()> {
-        self.bytes += b.len();
-        if self.bytes > MAX_STREAM { return Err(err("protocol", "ChatGPT stream exceeded the size limit")); }
-        self.pending.extend_from_slice(b);
-        while let Some(n) = self.pending.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.pending.drain(..=n).collect();
-            let s = std::str::from_utf8(&line[..line.len()-1]).map_err(|_| err("protocol", "Invalid ChatGPT stream encoding"))?.trim_end_matches('\r');
-            if s.is_empty() { self.event(rid)?; }
-            else if let Some(data) = s.strip_prefix("data:") { self.data.push(data.strip_prefix(' ').unwrap_or(data).to_owned()); }
+        self.bytes = self.bytes.saturating_add(b.len());
+        if self.bytes > MAX_STREAM { return Err(err("limit", "ChatGPT stream exceeded the size limit")); }
+        for &byte in b {
+            if self.after_cr && byte == b'\n' { self.after_cr = false; continue; }
+            self.after_cr = byte == b'\r';
+            if !self.after_cr && byte != b'\n' { self.pending.push(byte); continue; }
+            let line = std::str::from_utf8(&self.pending).map_err(|_| err("invalid_utf8", "Invalid stream encoding"))?;
+            let line = if self.started { line } else { line.trim_start_matches('\u{feff}') };
+            self.started = true;
+            if line.is_empty() {
+                self.event(rid)?;
+                if self.completed { break; }
+            } else if let Some(data) = line.strip_prefix("data:") {
+                self.data.push(data.strip_prefix(' ').unwrap_or(data).to_owned());
+            }
+            self.pending.clear();
         }
         Ok(())
     }
     fn finish(self) -> Result<String> {
+        if std::str::from_utf8(&self.pending).is_err() { return Err(err("invalid_utf8", "Invalid stream encoding")); }
+        if !self.seen_event { return Err(err("malformed_sse", "No complete stream events")); }
         if !self.completed { return Err(err("incomplete", "ChatGPT stream ended without a completed response")); }
         if self.text.trim().is_empty() { return Err(err("empty", "ChatGPT completed without text output")); }
         Ok(self.text)
@@ -591,18 +604,32 @@ pub async fn siwc_generate(app: AppHandle, state: State<'_, SiwcState>, account_
         return Err(err("model", "Choose an available ChatGPT model from the account catalog"));
     }
     let body = response_body(&model, &system, &prompt, schema);
-    let mut response = client.post(RESPONSES).bearer_auth(token).json(&body).send().await.map_err(|e| SiwcError { step: Some("responses"), ..neterr(e) })?;
+    let response = client.post(RESPONSES).header("Accept", "text/event-stream").bearer_auth(token).json(&body).send().await.map_err(|e| SiwcError { step: Some("responses"), ..neterr(e) })?;
+    read_stream(response).await
+}
+
+async fn read_stream(mut response: reqwest::Response) -> Result<String> {
     let rid = request_id(&response);
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         let error = api_error(Some(status), rid, &limited_body(response).await.unwrap_or(Value::Null));
         return Err(SiwcError { step: Some("responses"), ..error });
     }
-    let stream_error = |e: SiwcError| SiwcError {
-        step: Some("stream"), status: Some(status), request_id: rid.clone(), ..e
+    // Never expose arbitrary header values or response bodies to the UI.
+    let mime = match response.headers().get("content-type") {
+        None => "missing",
+        Some(raw) => match raw.to_str().unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+            "text/event-stream" => "text/event-stream",
+            "text/html" => "text/html",
+            "application/json" => "application/json",
+            _ => "other",
+        },
     };
-    if !response.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|s| s.starts_with("text/event-stream")) {
-        return Err(stream_error(err("protocol", "OpenAI did not return an event stream")));
+    let stream_error = |e: SiwcError| SiwcError {
+        mime: Some(mime), step: Some("stream"), status: Some(status), request_id: rid.clone(), ..e
+    };
+    if mime != "text/event-stream" {
+        return Err(stream_error(err("unexpected_content_type", "Expected an event stream")));
     }
     let mut parser = Sse::default();
     while let Some(chunk) = response.chunk().await.map_err(neterr).map_err(stream_error)? {
@@ -681,7 +708,7 @@ mod tests {
     #[test]
     fn split_sse_text_and_completed() {
         let mut s = Sse::default();
-        for piece in "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello 🌍\"}\r\n\r\ndata: {\"type\":\"response.completed\"}\n\n".as_bytes().chunks(3) {
+        for piece in "\u{feff}: ping\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello 🌍\"}\r\n\r\ndata: {\"type\":\"response.completed\"}\n\n".as_bytes().chunks(1) {
             s.feed(piece,&None).unwrap();
         }
         assert_eq!(s.finish().unwrap(),"hello 🌍");
@@ -701,5 +728,34 @@ mod tests {
     fn direct_admission_errors_do_not_echo_secret_body() {
         let e = api_error(Some(403),Some("req_mock".into()),&json!({"detail":"private token abc"}));
         assert_eq!(e.status,Some(403)); assert_eq!(e.code,"forbidden"); assert!(!e.message.contains("private"));
+    }
+
+    fn mock_http(mime: Option<&str>, body: &[u8]) -> Result<String> {
+        let mut builder = tauri::http::Response::builder().status(200);
+        if let Some(m) = mime { builder = builder.header("Content-Type", m); }
+        tauri::async_runtime::block_on(read_stream(builder.body(body.to_vec()).unwrap().into()))
+    }
+    #[test]
+    fn http_mime_and_safe_diagnostics() {
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\r\rdata: {\"type\":\"response.completed\"}\r\r";
+        assert_eq!(mock_http(Some("Text/Event-Stream ; charset=utf-8"), body).unwrap(), "OK");
+        for (header, expected) in [(None,"missing"), (Some("text/html; private"),"text/html"),
+            (Some("application/json"),"application/json"), (Some("text/event-stream-private"),"other")] {
+            let e = mock_http(header, b"private").unwrap_err();
+            assert_eq!(e.code,"unexpected_content_type");
+            assert_eq!((e.mime,e.step,e.status),(Some(expected),Some("stream"),Some(200)));
+            assert!(!serde_json::to_string(&e).unwrap().contains("private"));
+        }
+    }
+    #[test]
+    fn stream_failure_types() {
+        let cases: &[(&[u8], &str)] = &[(b"{}", "malformed_sse"),(b"<html>\n\n","malformed_sse"),
+            (b"data: private\n\n","malformed_sse"),(b"data: \xff\n","invalid_utf8"),
+            (b"data: {\"type\":\"response.output_text.delta\"}\n\n","missing_delta")];
+        for (body, code) in cases {
+            assert_eq!(mock_http(Some("text/event-stream"),body).unwrap_err().code,*code);
+        }
+        let mut s = Sse { bytes: MAX_STREAM, ..Default::default() };
+        assert_eq!(s.feed(b"x",&None).unwrap_err().code,"limit");
     }
 }
