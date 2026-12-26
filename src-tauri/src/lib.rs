@@ -6,18 +6,26 @@ mod gemini;
 mod piper;
 mod poses;
 mod secrets;
+mod siwc;
 mod tts;
 mod video;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(siwc::SiwcState::default())
         .manage(piper::PiperRuntimeState::default())
         .manage(video::VideoExportRuntimeState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
+            siwc::siwc_status,
+            siwc::siwc_sign_in,
+            siwc::siwc_select_account,
+            siwc::siwc_disconnect,
+            siwc::siwc_models,
+            siwc::siwc_generate,
             secrets::secret_set,
             secrets::secret_has,
             secrets::secret_mask,
