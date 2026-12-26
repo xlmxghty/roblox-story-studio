@@ -326,6 +326,12 @@ describe("UI: Video tab (Stage V1 + V2)", () => {
       expect(p.videoExportCalls[0]?.outputPath).toBe(customOut);
 
       const savedData = (await repo.load(proj.dir)).data;
+      const framing = screen.getByRole("checkbox", { name: /Крупный план/ });
+      await user.click(framing);
+      await waitFor(async () => expect((await repo.load(proj.dir)).data.closeFraming).toBe(true));
+      expect((await checkProject(repo, p.fs, proj.dir, (await repo.load(proj.dir)).data)).exportInfo.state).toBe("changed");
+      await user.click(framing);
+      await waitFor(async () => expect((await repo.load(proj.dir)).data.closeFraming).toBe(false));
       const check = () => checkProject(repo, p.fs, proj.dir, savedData);
       expect((await check()).exportInfo).toEqual({ state: "unchanged", file: "final_youtube.mp4" });
       audioMf.timing.interLinePauseSec += 1;

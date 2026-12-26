@@ -571,7 +571,7 @@ export const en = {
   contentModeLabel: "Content format",
   modeStandard: "Standard Story",
   modeStandardHint: "Short story 1–10 minutes (16:9 or 9:16)",
-  modeShortsTrailer: "Shorts Trailer — 45s",
+  modeShortsTrailer: "Shorts Trailer",
   modeShortsTrailerHint: "Intriguing 9:16 vertical trailer assembled from the best non-spoiler moments",
   modeLong20: "Long Story — 20 min",
   modeLong20Hint: "4 chapters · ~2400–3000 words · unified plot & Story Bible",
@@ -580,9 +580,9 @@ export const en = {
   badgeModeLong20: "20 min · 4 ch",
   badgeModeLong40: "40 min · 8 ch",
   badgeModeShorts: "Shorts 45s",
-  shortsSetupTitle: "Assemble Shorts Trailer (45 seconds, 9:16)",
+  shortsSetupTitle: "Assemble Shorts Trailer (9:16)",
   shortsSetupDesc:
-    "Pick an existing analyzed project to automatically assemble an intriguing 45-second spoiler-safe trailer, or create a new story first.",
+    "Pick an existing analyzed project to automatically assemble an intriguing spoiler-safe trailer, or create a new story first.",
   shortsSetupOpenBtn: "Open in Trailer Editor",
   shortsSetupNoProjects:
     "No analyzed projects yet. Create a story in Standard or 20 / 40 min mode first.",
@@ -627,11 +627,13 @@ export const en = {
   audioRetryFailedBtn: "Retry Failed Only ({n})",
 
   videoModeFull: "Full Video",
-  videoModeTrailer: "Shorts Trailer (45s)",
+  closeFraming: "Close framing · film and Shorts",
+  shortRecommendation: "Aim for 20–35s. Open on conflict and answer one question without revealing the film ending.",
+  videoModeTrailer: "Shorts Trailer",
   videoModeFactory: "Shorts Factory",
-  shortsTrailerTitle: "Shorts Trailer Maker — 45s (9:16)",
+  shortsTrailerTitle: "Shorts Trailer Maker (9:16)",
   shortsTrailerSummary:
-    "Clips: {clips} · Lines: {lines} · Duration: {duration} (target ~00:45.0) · Format: 9:16 (1080×1920)",
+    "Clips: {clips} · Lines: {lines} · Duration: {duration} · Format: 9:16 (1080×1920)",
   shortsRebuildBtn: "Rebuild Trailer",
   shortsResetExclusionsBtn: "Reset Exclusions & Rebuild",
   shortsSaveSrtBtn: "Save Trailer Subtitles (.srt)",
@@ -670,7 +672,7 @@ export const en = {
   shortsScoresLine: "Tension {tension} · Mystery {mystery} · Emotion {emotion} · Conflict {conflict}",
   shortsFactoryTitle: "Shorts Factory — Multiple Distinct Shorts from One Story",
   shortsFactoryHint:
-    "Select narrative angles to build independent 45-second 9:16 Shorts without duplicating scenes.",
+    "Select narrative angles to build independent 9:16 Shorts without duplicating scenes.",
   shortsFactoryGenerateBtn: "Generate Shorts Concepts",
   shortsFactoryOpenInEditorBtn: "Open in Editor & Export",
   shortsAngle_main_trailer: "Main Story Trailer",
@@ -691,7 +693,7 @@ export const en = {
   conceptExtraWishesLabel: "Extra wishes for the assistant (optional)",
   conceptExtraWishesPlaceholder: "E.g. school mystery, surprising twist, no harsh jumpscares…",
   conceptShortsNote:
-    "In Shorts Trailer mode, the assistant prepares a full-story concept rich in hooks and intrigue so you can later assemble a 45-second trailer from it.",
+    "In Shorts Trailer mode, the assistant prepares a full-story concept rich in hooks and intrigue so you can later assemble a trailer from it.",
   conceptNeedIdeaForExpand: "Enter a short idea in the Story Idea field first so Gemini can expand it.",
   conceptNeedSettingsForImprove: "Fill in at least the Story Idea or Additional Notes field first to review and improve settings.",
   conceptNoKeyHint: "A configured Gemini API key is required to use the Concept Assistant.",

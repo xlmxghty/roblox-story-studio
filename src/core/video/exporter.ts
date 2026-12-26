@@ -244,6 +244,8 @@ export async function exportProjectVideo(opts: ExportProjectVideoOptions): Promi
     });
 
     const layout = computeFrameLayout({
+      closeFraming: project.closeFraming,
+      focus: line,
       format: timeline.format,
       characters: layoutChars,
       activeSpeakerId: seg.isSpeech ? line.speakerId : null,

@@ -573,7 +573,7 @@ export const ru: Dict = {
   contentModeLabel: "Формат контента",
   modeStandard: "Обычная история",
   modeStandardHint: "Короткая история 1–10 минут (16:9 или 9:16)",
-  modeShortsTrailer: "Shorts Trailer — 45 секунд",
+  modeShortsTrailer: "Shorts Trailer",
   modeShortsTrailerHint: "Интригующий вертикальный трейлер 9:16 из лучших моментов готовой истории",
   modeLong20: "История — 20 минут",
   modeLong20Hint: "4 главы · ~2400–3000 слов · единый сюжет и Story Bible",
@@ -582,9 +582,9 @@ export const ru: Dict = {
   badgeModeLong20: "20 мин · 4 главы",
   badgeModeLong40: "40 мин · 8 глав",
   badgeModeShorts: "Shorts 45с",
-  shortsSetupTitle: "Сборка Shorts-трейлера (45 секунд, 9:16)",
+  shortsSetupTitle: "Сборка Shorts-трейлера (9:16)",
   shortsSetupDesc:
-    "Выберите существующий проанализированный проект, чтобы автоматически собрать интригующий 45-секундный трейлер без спойлеров, или сначала создайте новую историю.",
+    "Выберите существующий проанализированный проект, чтобы автоматически собрать интригующий трейлер без спойлеров, или сначала создайте новую историю.",
   shortsSetupOpenBtn: "Открыть в редакторе трейлера",
   shortsSetupNoProjects:
     "Пока нет проанализированных проектов. Создайте историю в режиме «Обычная история» или «20 / 40 минут».",
@@ -629,11 +629,13 @@ export const ru: Dict = {
   audioRetryFailedBtn: "Повторить только сбойные ({n})",
 
   videoModeFull: "Полное видео",
-  videoModeTrailer: "Shorts Трейлер (45с)",
+  closeFraming: "Крупный план · фильм и Shorts",
+  shortRecommendation: "Ориентир 20–35 с. Начните с конфликта и дайте ответ на один вопрос без раскрытия финала фильма.",
+  videoModeTrailer: "Shorts Трейлер",
   videoModeFactory: "Shorts Factory",
-  shortsTrailerTitle: "Shorts Trailer Maker — 45 секунд (9:16)",
+  shortsTrailerTitle: "Shorts Trailer Maker (9:16)",
   shortsTrailerSummary:
-    "Фрагментов: {clips} · Реплик: {lines} · Длительность: {duration} (цель ~00:45.0) · Формат: 9:16 (1080×1920)",
+    "Фрагментов: {clips} · Реплик: {lines} · Длительность: {duration} · Формат: 9:16 (1080×1920)",
   shortsRebuildBtn: "Пересобрать трейлер",
   shortsResetExclusionsBtn: "Сбросить исключения и пересобрать",
   shortsSaveSrtBtn: "Сохранить субтитры трейлера (.srt)",
@@ -672,7 +674,7 @@ export const ru: Dict = {
   shortsScoresLine: "Напряжение {tension} · Интрига {mystery} · Эмоции {emotion} · Конфликт {conflict}",
   shortsFactoryTitle: "Shorts Factory — серия вертикальных Shorts из одной истории",
   shortsFactoryHint:
-    "Выберите сюжетные углы для создания самостоятельных 45-секундных Shorts 9:16 без дублирования композиции.",
+    "Выберите сюжетные углы для создания самостоятельных Shorts 9:16 без дублирования композиции.",
   shortsFactoryGenerateBtn: "Предложить концепции Shorts",
   shortsFactoryOpenInEditorBtn: "Открыть в редакторе и экспорте",
   shortsAngle_main_trailer: "Главный трейлер истории",
@@ -693,7 +695,7 @@ export const ru: Dict = {
   conceptExtraWishesLabel: "Дополнительные пожелания для помощника (необязательно)",
   conceptExtraWishesPlaceholder: "Например: школьная мистика, неожиданный поворот, без страшных скримеров…",
   conceptShortsNote:
-    "В режиме Shorts Trailer помощник подготовит концепцию полноценной истории с яркими хуками и интригой, из которой затем удобно собрать 45-секундный трейлер.",
+    "В режиме Shorts Trailer помощник подготовит концепцию полноценной истории с яркими хуками и интригой, из которой затем удобно собрать трейлер.",
   conceptNeedIdeaForExpand: "Сначала введите короткую задумку в поле «Идея истории», чтобы развить её.",
   conceptNeedSettingsForImprove: "Заполните хотя бы «Идея истории» или «Дополнительные пожелания», чтобы улучшить настройки.",
   conceptNoKeyHint: "Для работы помощника нужен настроенный ключ Gemini API.",

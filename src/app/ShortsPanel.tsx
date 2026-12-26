@@ -255,6 +255,7 @@ export function ShortsPanel(props: {
           return;
         }
         const initialPlan = assembleShortsTrailer({
+          targetDurationMs: bible?.params.qualityBrief ? 30000 : undefined,
           analysis,
           audioManifest,
           backgroundManifest,
@@ -396,6 +397,8 @@ export function ShortsPanel(props: {
     });
 
     const layout = computeFrameLayout({
+      closeFraming: data.closeFraming,
+      focus: currentLine,
       format: "9:16",
       characters: layoutChars,
       activeSpeakerId: currentLine.speakerId,
@@ -404,7 +407,7 @@ export function ShortsPanel(props: {
       subtitlePosition,
     });
     return { frameLayout: layout, frameCharAssets: mappedAssets };
-  }, [analysis, currentScene, currentLine, data.characters, charAssets, charPoseAssets, charHasAlpha, subtitlePosition]);
+  }, [analysis, currentScene, currentLine, data.closeFraming, data.characters, charAssets, charPoseAssets, charHasAlpha, subtitlePosition]);
 
   useEffect(() => {
     if (mode !== "trailer") return;
@@ -429,6 +432,7 @@ export function ShortsPanel(props: {
     if (!analysis || !activePlan) return;
     const exclusions = resetExclusions ? [] : activePlan.excludedCandidateIds;
     const rebuilt = assembleShortsTrailer({
+      targetDurationMs: activePlan.targetDurationMs,
       analysis,
       audioManifest,
       backgroundManifest,
@@ -565,6 +569,7 @@ export function ShortsPanel(props: {
   function handleRunFactory() {
     if (!analysis) return;
     const generated = generateShortsFactoryConcepts({
+      targetDurationMs: bible?.params.qualityBrief ? 30000 : undefined,
       analysis,
       audioManifest,
       backgroundManifest,
@@ -678,6 +683,7 @@ export function ShortsPanel(props: {
 
   return (
     <div data-testid="shorts-trailer-panel">
+      <p className="muted">{t("shortRecommendation")}</p>
       {shortsManifest && shortsManifest.plans.length > 1 && activePlan && (
         <div className="card panel" style={{ marginBottom: 10 }}>
           <div className="row wrap">

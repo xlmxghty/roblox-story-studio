@@ -752,11 +752,12 @@ export class ProjectRepository {
 
   updateSettings(
     dir: string,
-    patch: { name?: string; language?: Lang; format?: VideoFormat; contentMode?: ContentMode },
+    patch: { closeFraming?: boolean; name?: string; language?: Lang; format?: VideoFormat; contentMode?: ContentMode },
   ): Promise<ProjectData> {
     return this.update(dir, (d) => {
       if (patch.name !== undefined && patch.name.trim().length > 0) d.name = patch.name.trim();
       if (patch.language) d.language = patch.language;
+      if (patch.closeFraming !== undefined) d.closeFraming = patch.closeFraming;
       if (patch.format) d.format = patch.format;
       if (patch.contentMode) d.contentMode = patch.contentMode;
     });

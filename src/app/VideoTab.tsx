@@ -128,6 +128,7 @@ export function VideoTab(props: {
   const [customOutputPath, setCustomOutputPath] = useState<string | null>(null);
   const [quality, setQuality] = useState<VideoExportQuality>("standard");
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
+  const [savingFrame, setSavingFrame] = useState(false);
   const [savingReaction, setSavingReaction] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<VideoExportProgress | null>(null);
@@ -390,6 +391,8 @@ export function VideoTab(props: {
     });
 
     const layout = computeFrameLayout({
+      closeFraming: data.closeFraming,
+      focus: currentLine,
       format: data.format,
       characters: layoutChars,
       activeSpeakerId: currentLine.speakerId,
@@ -398,7 +401,7 @@ export function VideoTab(props: {
       subtitlePosition,
     });
     return { frameLayout: layout, frameCharAssets: mappedAssets };
-  }, [analysis, currentScene, currentLine, data.format, data.characters, charAssets, charPoseAssets, charHasAlpha, subtitlePosition]);
+  }, [analysis, currentScene, currentLine, data.closeFraming, data.format, data.characters, charAssets, charPoseAssets, charHasAlpha, subtitlePosition]);
 
   // Draw live preview frame on HTML5 <canvas>.
   useEffect(() => {
@@ -653,6 +656,17 @@ export function VideoTab(props: {
         />
       </div>
 
+      <label className="inline">
+        <input type="checkbox" checked={!!data.closeFraming} disabled={savingFrame || exporting}
+          onChange={async e => {
+            const closeFraming = e.target.checked;
+            setSavingFrame(true);
+            try { props.onData(await repo.updateSettings(dir, { closeFraming })); }
+            catch (error) { setErrorMsg(err(error)); }
+            finally { setSavingFrame(false); }
+          }} />
+        {t("closeFraming")}
+      </label>
       {videoSubMode !== "full" ? (
         <ShortsPanel
           mode={videoSubMode}

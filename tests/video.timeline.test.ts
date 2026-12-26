@@ -343,3 +343,24 @@ describe("Video timeline, readiness diagnostics, SRT, and 16:9 / 9:16 layout", (
     expect(wrapped.join(" ")).toBe("Это очень длинная русская реплика персонажа для проверки переноса строк");
   });
 });
+
+it("frames reactions and portrait shots with fixed feet through pauses and two safe subtitle lines", () => {
+  for (const format of ["16:9", "9:16"] as const) {
+    const input = { format, characters: ["Maya","Alex"].map(id => ({ id, name: id, hasImage: true, hasAlpha: true })),
+      subtitlePosition: "above_speaker" as const, activeSpeakerId: "Maya", subtitleText: "Wait! The clock just moved backwards again.",
+      focus: { speakerId: "Maya", emotion: "surprised" } };
+    const legacy = computeFrameLayout(input);
+    expect(computeFrameLayout({ ...input, closeFraming: false })).toEqual(legacy);
+    const shot = computeFrameLayout({ ...input, closeFraming: true });
+    const pause = computeFrameLayout({ ...input, closeFraming: true, activeSpeakerId: null, subtitleText: "" });
+    expect(shot.characters).toHaveLength(1);
+    expect(shot.characters[0]!.box).toEqual(pause.characters[0]!.box);
+    expect(shot.characters[0]!.box.height).toBeGreaterThan(legacy.characters[0]!.box.height);
+    const sub = shot.subtitle!;
+    expect(sub.lines.length).toBeLessThanOrEqual(2);
+    expect(sub.lines.join(" ")).toBe(input.subtitleText);
+    expect(sub.box.y).toBeGreaterThanOrEqual(shot.safeMargins.top);
+    expect(sub.box.y + sub.box.height).toBeLessThan(shot.characters[0]!.box.y);
+    expect(sub.box.x + sub.box.width).toBeLessThanOrEqual(shot.width - shot.safeMargins.right);
+  }
+});

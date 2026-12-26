@@ -18,6 +18,7 @@ export async function movieInputs(data: ProjectData, analysis: Analysis | null, 
   const images = new Set(cast.map(c => c.imageCharacterId));
   const sound = audio ?? createDefaultAudioManifest();
   return sha256Hex(JSON.stringify({
+    closeFraming: data.closeFraming || undefined,
     script: data.script.textSha256, format: data.format, language: analysis?.language,
     lines: analysis?.lines.map(l => l.included ? l : { sceneBreak: l.sceneBreak }),
     cast, images: data.characters.filter(c => images.has(c.id)).map(c => {

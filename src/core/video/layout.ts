@@ -156,6 +156,8 @@ function horizontalCenters(count: number, format: VideoFormat, width: number, sa
  *   or centered in the bottom safe band (never covering faces or YouTube Shorts UI).
  */
 export function computeFrameLayout(input: {
+  closeFraming?: boolean;
+  focus?: { speakerId: string | null; emotion: string };
   format: VideoFormat;
   characters: LayoutCharacterInput[];
   activeSpeakerId: string | null;
@@ -165,13 +167,19 @@ export function computeFrameLayout(input: {
 }): VideoFrameLayout {
   const { width, height } = VIDEO_RESOLUTIONS[input.format];
   const safe = getSafeMargins(input.format);
-  const visible = selectVisibleCharacters(input.characters, input.activeSpeakerId);
+  // Keep the same shot through the pause following a line, including its floor anchor.
+  const close = input.closeFraming;
+  const vertical = input.format === "9:16";
+  const lead = close && input.focus && input.characters.find(c => c.id === input.focus?.speakerId);
+  const reaction = ["surprised", "scared", "angry", "sad"].includes(input.focus?.emotion ?? "");
+  const visible = lead && (vertical || reaction) ? [lead] :
+    selectVisibleCharacters(input.characters, close ? input.focus?.speakerId ?? null : input.activeSpeakerId);
   const count = visible.length;
 
   const centers = horizontalCenters(count, input.format, width, safe);
 
   // Base character heights tuned so characters are bold & clear while leaving generous headroom above faces.
-  const baseHeight =
+  const baseHeight = close ? (vertical ? (count === 1 ? 1080 : 720) : (count === 1 ? 750 : 665)) :
     input.format === "16:9"
       ? count <= 2
         ? 540
@@ -186,7 +194,8 @@ export function computeFrameLayout(input: {
             ? 500
             : 440;
 
-  const maxSlotWidth =
+  const maxSlotWidth = close ? (vertical ? (count === 1 ? 850 : Math.floor(830 / count)) :
+    [0, 900, 680, 490, 390][count] ?? 390) :
     input.format === "16:9"
       ? count <= 2
         ? 460
@@ -206,8 +215,8 @@ export function computeFrameLayout(input: {
   const characterSlots: CharacterSlotLayout[] = visible.map((char, idx) => {
     const isSpeaking = Boolean(input.activeSpeakerId && char.id === input.activeSpeakerId);
     const hasAnySpeaker = Boolean(input.activeSpeakerId);
-    const scale = isSpeaking ? 1.06 : hasAnySpeaker ? 0.94 : 1.0;
-    const liftY = isSpeaking ? 14 : 0;
+    const scale = close ? 1 : isSpeaking ? 1.06 : hasAnySpeaker ? 0.94 : 1.0;
+    const liftY = close ? 0 : isSpeaking ? 14 : 0;
 
     const rawAspect = char.imageAspect && Number.isFinite(char.imageAspect) && char.imageAspect > 0 ? char.imageAspect : 0.72;
     const clampedAspect = Math.max(0.45, Math.min(1.15, rawAspect));
@@ -266,11 +275,12 @@ export function computeFrameLayout(input: {
         ? 23
         : 27;
 
-  const wrappedLines = wrapSubtitleText(trimmedText, maxChars, 3);
+  const wrappedLines = close ? wrapSubtitleText(trimmedText, Math.max(maxChars, Math.ceil([...trimmedText].length / 2)), 2)
+    : wrapSubtitleText(trimmedText, maxChars, 3);
   const longestChars = wrappedLines.reduce((m, l) => Math.max(m, [...l].length), 0);
 
   const paddingX = input.format === "16:9" ? 34 : 30;
-  const paddingY = input.format === "16:9" ? 22 : 22;
+  const paddingY = close ? 12 : 22;
   const speakerPillHeight = speakerName ? Math.round(fontSize * 0.9) : 0;
   const speakerGap = speakerName ? 10 : 0;
 
