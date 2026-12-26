@@ -803,13 +803,13 @@ export function ProjectScreen(props: {
       )}
 
       {tab === "analysis" && (
-        <AnalysisTab key={analysisRev} dir={dir} data={data} flushScript={flush} onData={setData} onScriptText={setText} />
+        <AnalysisTab brief={bibleState?.bible.params.qualityBrief} key={analysisRev} dir={dir} data={data} flushScript={flush} onData={setData} onScriptText={setText} />
       )}
 
       <div hidden={tab !== "youtube"}>
         <YouTubeTab key={dir} dir={dir} data={data} script={text} bible={bibleState?.bible} active={tab === "youtube"} />
       </div>
-      {tab === "backgrounds" && <BackgroundsTab key={analysisRev} dir={dir} format={data.format}
+      {tab === "backgrounds" && <BackgroundsTab brief={bibleState?.bible.params.qualityBrief} key={analysisRev} dir={dir} format={data.format}
         pendingArt={pendingArt} onPending={(key, prompt) => setPendingArt(prev => {
           const next = { ...prev };
           if (prompt === null) delete next[key];

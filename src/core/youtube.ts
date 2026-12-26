@@ -35,10 +35,12 @@ export function publicationRequest(model: string, format: VideoFormat, language:
       "One honest intriguing title under 80 characters using a specific story detail. No invented claims.",
       "Two short description paragraphs teasing the premise and stakes. Return 4–9 precise comma-separated tags, no hashtags or keyword stuffing.",
       "Never disclose the culprit, solution, twist, outcome or hidden identities in ANY field. Do not quote the ending.",
+      short ? "Standalone 20–35 second mini-story: hook and a small payoff without the film solution. Vertical thumbnail: one large face and one conflict inside the central safe zone." :
+        "Landscape thumbnail: large protagonist opposite one visible conflict. Keep both readable at phone size.",
       "thumbnail: one English Nano Banana image prompt for " + format + ". Use the attached protagonist reference exactly, preserving Roblox avatar face, hair, outfit and proportions.",
       "Show the opening dilemma with one concrete prop or threat, expressive pose, bold light contrast, large mobile-readable silhouette, simple background, no text, logos or clutter.",
     ].join("\n"),
-    prompt: JSON.stringify({ hero, premise: bible?.params.idea, genre: bible?.params.genre,
+    prompt: JSON.stringify({ qualityBrief: bible?.params.qualityBrief, hero, premise: bible?.params.idea, genre: bible?.params.genre,
       cast: bible?.characters.map(({ name }) => name),
       opening: script.trim().slice(0, Math.min(6000, Math.ceil(script.trim().length * 0.55))) }),
     schema: { type: "object", required: [...fields],

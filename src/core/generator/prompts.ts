@@ -47,6 +47,7 @@ export function buildPlanPrompt(params: StoryGenerationParams, budget: PacingBud
     `Named characters: ${Math.max(1, Math.min(12, Math.round(params.characterCount)))}.`,
     `Narrator: ${params.includeNarrator ? "allowed when helpful" : "DO NOT use a narrator — 100% character dialogue (including solo monologues)."}`,
   ];
+  if (params.qualityBrief) parts.push(params.qualityBrief);
   if (params.notes?.trim()) parts.push(`Additional user notes: ${params.notes.trim()}`);
   return parts.join("\n");
 }
@@ -85,6 +86,7 @@ export function buildBatchPrompt(opts: {
   parts.push(`Title: ${bible.title}`);
   parts.push(`Synopsis: ${bible.synopsis}`);
   parts.push(`Genre: ${genreText(bible.params)} | Content mode: ${bible.params.contentMode ?? bible.contentMode ?? "standard"}`);
+  if (bible.params.qualityBrief) parts.push(bible.params.qualityBrief);
   if (bible.params.notes?.trim()) {
     parts.push(`Story concept & style guidelines (follow faithfully):\n${bible.params.notes.trim()}`);
   }

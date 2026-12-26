@@ -22,6 +22,7 @@ type SaveState = "saved" | "saving" | "unsaved" | "error";
 type Filter = "all" | "review" | "spoken";
 
 export function AnalysisTab(props: {
+  brief?: string;
   dir: string;
   data: ProjectData;
   flushScript: () => Promise<void>;
@@ -124,7 +125,9 @@ export function AnalysisTab(props: {
           : await analyzeWithGemini({
               ...common,
               model: platform.settings.get("geminiModel")?.trim() || DEFAULT_GEMINI_MODEL,
-              transport: platform.gemini,
+              transport: props.brief ? { generate: req => platform.gemini.generate({
+                ...req, prompt: req.prompt + "\nContext for emotion and intonation only. Preserve every source line exactly.\n" + props.brief,
+              }) } : platform.gemini,
               onProgress: (done, total) => setProgress({ done, total }),
               isCancelled: () => cancel.current,
             });

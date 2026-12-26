@@ -40,6 +40,7 @@ const SECTION_LABEL_KEYS: Record<ConceptSectionKey, Key> = {
 };
 
 export function ConceptAssistantPanel(props: {
+  qualityBrief?: string;
   form: StorySetupFormState;
   hasKey: boolean | null;
   onOpenSettings: () => void;
@@ -106,7 +107,7 @@ export function ConceptAssistantPanel(props: {
           contentMode: form.contentMode,
           durationMin: form.durationMin,
           format: form.format,
-          extraWishes: extraWishes.trim() || undefined,
+          extraWishes: [extraWishes.trim(), props.qualityBrief].filter(Boolean).join("\n") || undefined,
           transport: platform.gemini,
           model,
           signal: ctrl.signal,
@@ -114,7 +115,7 @@ export function ConceptAssistantPanel(props: {
       } else if (mode === "expand_idea") {
         res = await expandUserIdea({
           idea: form.idea,
-          extraWishes: extraWishes.trim() || undefined,
+          extraWishes: [extraWishes.trim(), props.qualityBrief].filter(Boolean).join("\n") || undefined,
           currentGenre: form.genre,
           language: form.language,
           contentMode: form.contentMode,
@@ -127,7 +128,7 @@ export function ConceptAssistantPanel(props: {
       } else {
         res = await improveStorySettings({
           form,
-          extraWishes: extraWishes.trim() || undefined,
+          extraWishes: [extraWishes.trim(), props.qualityBrief].filter(Boolean).join("\n") || undefined,
           transport: platform.gemini,
           model,
           signal: ctrl.signal,
@@ -177,7 +178,7 @@ export function ConceptAssistantPanel(props: {
         contentMode: form.contentMode,
         durationMin: form.durationMin,
         format: form.format,
-        instruction: extraWishes.trim() || undefined,
+        instruction: [extraWishes.trim(), props.qualityBrief].filter(Boolean).join("\n") || undefined,
         transport: platform.gemini,
         model,
         signal: ctrl.signal,

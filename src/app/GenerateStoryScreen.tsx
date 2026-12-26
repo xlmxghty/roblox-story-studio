@@ -1,5 +1,5 @@
 import { matchImages } from "../core/analysis/builder";
-import { LanternTemplate, type LanternAvatar, lanternBrief } from "./LanternTemplate";
+import { LanternTemplate, type LanternAvatar, lanternBrief, qualityDefault } from "./LanternTemplate";
 import { useEffect, useRef, useState } from "react";
 import { AnalysisCancelled, DEFAULT_GEMINI_MODEL } from "../core/analysis/gemini";
 import { buildScenes } from "../core/analysis/scenes";
@@ -93,6 +93,7 @@ export function GenerateStoryScreen(props: {
   const [characterCount, setCharacterCount] = useState(3);
   const [format, setFormat] = useState<VideoFormat>("16:9");
   const [includeNarrator, setIncludeNarrator] = useState(false);
+  const [quality, setQuality] = useState("");
   const [notes, setNotes] = useState("");
 
   // Step 2: editable Story Bible
@@ -174,6 +175,7 @@ export function GenerateStoryScreen(props: {
       targetDurationSec,
       characterCount: Math.max(1, Math.min(12, Math.round(characterCount))),
       includeNarrator,
+      ...(quality.trim() ? { qualityBrief: quality.trim() } : {}),
       notes: notes.trim() || undefined,
       ...(isLongMode ? { contentMode } : {}),
     };
@@ -481,6 +483,7 @@ export function GenerateStoryScreen(props: {
         <div>
           <LanternTemplate active={lantern} avatar={avatar} select={selectAvatar} disabled={planning} apply={() => {
             enableLantern(true);
+            setQuality(qualityDefault);
             setLanguage("en");
             setFormat("16:9");
             selectContentMode("standard");
@@ -515,7 +518,12 @@ export function GenerateStoryScreen(props: {
           </div>
 
           {/* V5 Optional Gemini Story Concept Assistant */}
+          {lantern && <label className="field">
+            <span>{uiLang === "ru" ? "Требования к истории · очистите, чтобы отключить" : "Quality brief · clear to disable"}</span>
+            <textarea rows={4} value={quality} onChange={e => setQuality(e.target.value)} />
+          </label>}
           <ConceptAssistantPanel
+            qualityBrief={quality.trim()}
             form={{
               idea,
               genre,

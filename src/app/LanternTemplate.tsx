@@ -7,6 +7,7 @@ import { useBlobUrl } from "./hooks";
 import { loadProfiles } from "./VoiceProfiles";
 
 export type LanternAvatar = { name: string; file: PickedFile };
+export const qualityDefault = "English, ages 13+. Maya faces a visible conflict in seconds 1–3. Show the stakes by second 15. Use short conversational lines, distinct emotions and restrained intonation cues in the existing fields, never spoken stage directions. Show actions and concrete visual clues. Make each turn change Maya’s choices. Resolve the mystery naturally without padding. Include a self-contained 20–35 second hook and small payoff that keeps the final reveal secret.";
 export const lanternBrief = "Maya is the recurring protagonist of this Glitch Lantern Roblox mystery. Give her the central discovery and an active role in solving it.";
 
 function Preview({ file }: { file: PickedFile }) {

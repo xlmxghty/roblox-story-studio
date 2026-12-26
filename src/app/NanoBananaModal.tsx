@@ -93,6 +93,7 @@ export function NanoBananaModal(props: {
   location: AnalysisLocation;
   format: VideoFormat;
   hasExistingBackground: boolean;
+  brief?: string;
   initialPrompt?: string;
   onOpened: (prompt: string) => void;
   onImport: (opts: { file: PickedFile; prompt: string }) => Promise<void>;
@@ -101,7 +102,12 @@ export function NanoBananaModal(props: {
   const { platform, t, err, confirm } = useApp();
   const { location, format, hasExistingBackground, onImport, onClose } = props;
 
-  const [prompt, setPrompt] = useState(() => props.initialPrompt ?? buildBackgroundPrompt(location, format));
+  function defaultPrompt() {
+    const base = buildBackgroundPrompt(location, format);
+    return props.brief ? base + "\nStory context for lighting and visible props only: " + props.brief +
+      "\nRender only the empty location. No people, avatars, dialogue, text or solution clues." : base;
+  }
+  const [prompt, setPrompt] = useState(() => props.initialPrompt ?? defaultPrompt());
   const [sessionStartedAt, setSessionStartedAt] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -335,7 +341,7 @@ export function NanoBananaModal(props: {
                 className="btn"
                 type="button"
                 disabled={busy}
-                onClick={() => setPrompt(buildBackgroundPrompt(location, format))}
+                onClick={() => setPrompt(defaultPrompt())}
               >
                 {t("nbResetPromptBtn")}
               </button>

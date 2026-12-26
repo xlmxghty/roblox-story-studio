@@ -56,6 +56,7 @@ export interface StoryGenerationParams {
   /** Narrator is disabled by default; only generated when explicitly requested. */
   includeNarrator?: boolean;
   /** Extra user preferences (tone, age rating, specific plot twists, etc.). */
+  qualityBrief?: string;
   notes?: string;
   /** V4 content generation mode (`standard` by default; `long_20m` = 4 chapters, `long_40m` = 8 chapters). */
   contentMode?: StoryLengthMode;

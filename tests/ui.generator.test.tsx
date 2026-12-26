@@ -90,6 +90,7 @@ describe("UI: AI story generator (Stage B)", () => {
     const dir = (await repo.list())[0]!.dir;
     const { data } = await repo.load(dir);
     expect(data.characters[0]?.name).toBe("Maya");
+    expect(p.geminiCalls.every(c => c.prompt.includes("seconds 1–3"))).toBe(true);
     expect((await repo.loadAnalysis(dir))?.characters.find(c => c.name === "Maya")?.imageCharacterId).toBe(data.characters[0]!.id);
     expect((await repo.loadStoryBible(dir))?.bible.params).toMatchObject({ language: "en", targetDurationSec: 360, format: "16:9" });
     expect(p.ttsCalls).toHaveLength(0);

@@ -236,6 +236,7 @@ function LocationBackgroundCard(props: {
 }
 
 export function BackgroundsTab(props: { dir: string; format: VideoFormat;
+  brief?: string;
   pendingArt: Record<string, string>; onPending: (key: string, prompt: string | null) => void;
 }) {
   const { repo, platform, t, err, confirm } = useApp();
@@ -497,6 +498,7 @@ export function BackgroundsTab(props: { dir: string; format: VideoFormat;
       {nanoBananaLoc && (
         <NanoBananaModal
           location={nanoBananaLoc}
+          brief={props.brief}
           initialPrompt={props.pendingArt[artKey(nanoBananaLoc)]}
           onOpened={prompt => props.onPending(artKey(nanoBananaLoc), prompt)}
           format={format}
