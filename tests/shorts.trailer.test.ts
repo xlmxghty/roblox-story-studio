@@ -456,6 +456,23 @@ describe("V4.1 & V4.5 — Shorts Trailer Maker (45s) & Shorts Factory", () => {
     expect(trapCand.scores.hookStrength).toBeGreaterThan(greetingCand.scores.hookStrength + 30);
   });
 
+  it("keeps a safe two-line exchange after the hook for a brief-led short", async () => {
+    const { analysis, audioManifest, bible } = await seedRichStoryProject();
+    const candidates = analyzeTrailerCandidates({ analysis, audioManifest, bible });
+    const lines = analysis.lines.filter(l => l.included);
+    const pool = [0, 1, 2].map(i => ({ ...candidates[0]!, candidateId: "beat" + i,
+      lineIds: i === 1 ? [lines[3]!.id, lines[4]!.id] : [lines[i === 0 ? 1 : 6]!.id],
+      storyPosition: [0.18, 0.45, 0.7][i]!, spoilerRisk: "safe" as const,
+      previewText: i === 1 ? "Who moved it? The clock moved by itself." : "What happened?",
+      speechDurationMs: 3500 }));
+    pool[0]!.scores = { ...pool[0]!.scores, hookStrength: 100 };
+    pool[0]!.compositeScore = 100;
+    const plan = assembleShortsTrailer({ analysis, audioManifest, candidates: pool, targetDurationMs: 30000,
+      bible: { ...bible, params: { ...bible.params, qualityBrief: "Short story" } } });
+    expect(plan.clips[0]?.phase).toBe("hook");
+    expect(plan.clips.at(-1)?.lineIds).toEqual(pool[1]!.lineIds);
+  });
+
   it("assembles a ~45s 9:16 trailer (not a naive start trim), excludes all spoilers, preserves A/V sync & original story immutability, and exports MP4", async () => {
     const { p, proj, analysis, audioManifest, bgManifest, bible } = await seedRichStoryProject();
     const originalTimeline = buildVideoTimeline({

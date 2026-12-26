@@ -579,7 +579,7 @@ export const en = {
   modeLong40Hint: "8 chapters · ~4800–6000 words · deep multi-arc plot without filler",
   badgeModeLong20: "20 min · 4 ch",
   badgeModeLong40: "40 min · 8 ch",
-  badgeModeShorts: "Shorts 45s",
+  badgeModeShorts: "Shorts",
   shortsSetupTitle: "Assemble Shorts Trailer (9:16)",
   shortsSetupDesc:
     "Pick an existing analyzed project to automatically assemble an intriguing spoiler-safe trailer, or create a new story first.",

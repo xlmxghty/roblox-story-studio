@@ -212,7 +212,9 @@ export function assembleShortsTrailer(opts: AssembleShortsTrailerOptions): Short
   const selectedByPhase: { phase: TrailerPhase; candidate: TrailerCandidate }[] = [];
   let accumulatedMs = 0;
 
+  let endOrder = Infinity;
   const canTake = (c: TrailerCandidate, maxBudgetMs: number): boolean => {
+    if (c.lineIds.some(id => (lineOrderMap.get(id) ?? 0) >= endOrder)) return false;
     if (c.lineIds.some((id) => usedLineIds.has(id))) return false;
     const addMs = estimateClipBeatMs(c, false);
     // Always allow at least the first 2 clips even if individual WAVs are long, while respecting MAX_TRAILER_DURATION_MS
@@ -245,7 +247,15 @@ export function assembleShortsTrailer(opts: AssembleShortsTrailerOptions): Short
   ) || takeBest("hook", () => true, targetDurationMs);
 
   // 2. Cliffhanger (~40–45s closing beat): reserve a strong unresolved moment before filling the middle
-  takeBest("cliffhanger", (c) => c.storyPosition >= 0.25, targetDurationMs);
+  // Prefer a self-contained exchange after the hook, never a warning or a new question.
+  const hook = selectedByPhase[0]?.candidate;
+  const shortBrief = opts.bible?.params?.qualityBrief && targetDurationMs <= 35000;
+  const exchange = shortBrief && hook && takeBest("peak", c =>
+    c.spoilerRisk === "safe" && c.lineIds.length === 2 &&
+    firstLineOrder(c) > firstLineOrder(hook) && !/[?…]\s*$/.test(c.previewText) &&
+    accumulatedMs + estimateClipBeatMs(c, false) <= targetDurationMs, targetDurationMs);
+  if (exchange) endOrder = firstLineOrder(selectedByPhase[1]!.candidate);
+  else takeBest("cliffhanger", (c) => c.storyPosition >= 0.25, targetDurationMs);
 
   // 3. Setup (~3–12s): early story context (`storyPosition <= 0.38`)
   takeBest("setup", (c) => c.storyPosition <= 0.38, targetDurationMs);

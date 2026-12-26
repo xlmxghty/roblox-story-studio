@@ -581,7 +581,7 @@ export const ru: Dict = {
   modeLong40Hint: "8 глав · ~4800–6000 слов · глубокий сюжет без повторов",
   badgeModeLong20: "20 мин · 4 главы",
   badgeModeLong40: "40 мин · 8 глав",
-  badgeModeShorts: "Shorts 45с",
+  badgeModeShorts: "Shorts",
   shortsSetupTitle: "Сборка Shorts-трейлера (9:16)",
   shortsSetupDesc:
     "Выберите существующий проанализированный проект, чтобы автоматически собрать интригующий трейлер без спойлеров, или сначала создайте новую историю.",
