@@ -35,6 +35,16 @@ it("requires explicit sharing and model selection in settings, preserves Gemini"
   fireEvent.click(screen.getByText("Enable usage sharing"));
   await screen.findByText("Mock model");
   fireEvent.change(screen.getByLabelText("ChatGPT model"),{target:{value:"mock"}});
+  expect(siwc.generate).not.toHaveBeenCalled();
+  vi.mocked(siwc.generate).mockResolvedValueOnce("OK");
+  fireEvent.click(screen.getByText("Test ChatGPT"));
+  await screen.findByText("ChatGPT · OK");
+  expect(siwc.generate).toHaveBeenCalledWith({accountId:"local-1",model:"mock",system:"",prompt:"Say exactly: OK"});
+  vi.mocked(siwc.generate).mockRejectedValueOnce({step:"responses",status:400,code:"unsupported_parameter",param:"input",requestId:"req_mock",message:"private"});
+  fireEvent.click(screen.getByText("Test ChatGPT"));
+  const alert = await screen.findByRole("alert");
+  await waitFor(() => expect(alert.textContent).toContain("unsupported_parameter · responses · HTTP 400 · request ID req_mock · param input"));
+  expect(alert.textContent).not.toContain("private");
   const c = textClient(p);
   expect(await c.ready()).toBe(true);
   expect(c.mismatch({model:"mock"})).toBe(true);

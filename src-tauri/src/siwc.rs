@@ -36,10 +36,11 @@ pub struct SiwcError {
     status: Option<u16>,
     request_id: Option<String>,
     param: Option<String>,
+    step: Option<&'static str>,
 }
 type Result<T> = std::result::Result<T, SiwcError>;
 fn err(code: &str, message: &str) -> SiwcError {
-    SiwcError { code: code.into(), message: message.into(), status: None, request_id: None, param: None }
+    SiwcError { code: code.into(), message: message.into(), status: None, request_id: None, param: None, step: None }
 }
 fn clock() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
 fn random_bytes<const N: usize>() -> Result<[u8; N]> {
@@ -83,6 +84,9 @@ fn api_error(status: Option<u16>, request_id: Option<String>, v: &Value) -> Siwc
         "invalid_client" => ("invalid_client", "ChatGPT client registration was rejected."),
         "invalid_grant" | "invalid_refresh_token" | "token_expired" | "refresh_token_expired" | "refresh_token_invalidated" | "refresh_token_reused" =>
             ("invalid_grant", "ChatGPT authorization has expired or was revoked. Sign in again."),
+        "invalid_request_error" | "invalid_value" | "unsupported_parameter" | "unsupported_value" |
+        "model_not_found" | "context_length_exceeded" | "rate_limit_exceeded" | "server_error" |
+        "invalid_type" | "missing_required_parameter" => (raw.unwrap(), "Request rejected by OpenAI."),
         _ => match status {
             Some(401) => ("auth", "ChatGPT authorization was rejected."),
             Some(403) => ("forbidden", "ChatGPT denied this request. Check account, policy and plan permission."),
@@ -92,7 +96,7 @@ fn api_error(status: Option<u16>, request_id: Option<String>, v: &Value) -> Siwc
             _ => ("api_error", "OpenAI did not complete the request."),
         }
     };
-    SiwcError { code: known.0.into(), message: known.1.into(), status, request_id,
+    SiwcError { step: None, code: known.0.into(), message: known.1.into(), status, request_id,
         param: diagnostic(v.pointer("/error/param").and_then(Value::as_str)) }
 }
 async fn limited_body(mut r: reqwest::Response) -> Result<Value> {
@@ -569,7 +573,9 @@ fn response_body(model: &str, system: &str, prompt: &str, schema: Option<Value>)
     // SIWC docs permit instructions and user input. Do not send unsupported Gemini parameters.
     let mut instructions = system.to_owned();
     if let Some(schema) = schema { instructions.push_str("\nReturn valid JSON conforming to this schema. Do not include surrounding markdown.\n"); instructions.push_str(&schema.to_string()); }
-    json!({ "model": model, "instructions": instructions, "input": [{"role":"user","content":prompt}], "store":false, "stream":true })
+    let mut body = json!({ "model": model, "input": [{"role":"user","content":prompt}], "store":false, "stream":true });
+    if !instructions.is_empty() { body["instructions"] = Value::String(instructions); }
+    body
 }
 #[tauri::command]
 pub async fn siwc_generate(app: AppHandle, state: State<'_, SiwcState>, account_id: String, model: String, system: String, prompt: String, schema: Option<Value>) -> Result<String> {
@@ -579,27 +585,31 @@ pub async fn siwc_generate(app: AppHandle, state: State<'_, SiwcState>, account_
     let i = profile_index(&r, &account_id)?;
     authorized(&r, i)?;
     let client = http()?;
-    refresh(&client, &mut r, i).await?;
+    refresh(&client, &mut r, i).await.map_err(|e| SiwcError { step: Some("refresh"), ..e })?;
     let token = &authorized(&r, i)?.access_token;
-    if !catalog(&client, token).await?.iter().any(|m| m.slug == model) {
+    if !catalog(&client, token).await.map_err(|e| SiwcError { step: Some("catalog"), ..e })?.iter().any(|m| m.slug == model) {
         return Err(err("model", "Choose an available ChatGPT model from the account catalog"));
     }
     let body = response_body(&model, &system, &prompt, schema);
-    let mut response = client.post(RESPONSES).bearer_auth(token).json(&body).send().await.map_err(neterr)?;
+    let mut response = client.post(RESPONSES).bearer_auth(token).json(&body).send().await.map_err(|e| SiwcError { step: Some("responses"), ..neterr(e) })?;
     let rid = request_id(&response);
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(api_error(Some(status), rid, &limited_body(response).await.unwrap_or(Value::Null)));
+        let error = api_error(Some(status), rid, &limited_body(response).await.unwrap_or(Value::Null));
+        return Err(SiwcError { step: Some("responses"), ..error });
     }
+    let stream_error = |e: SiwcError| SiwcError {
+        step: Some("stream"), status: Some(status), request_id: rid.clone(), ..e
+    };
     if !response.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|s| s.starts_with("text/event-stream")) {
-        return Err(err("protocol", "OpenAI did not return an event stream"));
+        return Err(stream_error(err("protocol", "OpenAI did not return an event stream")));
     }
     let mut parser = Sse::default();
-    while let Some(chunk) = response.chunk().await.map_err(neterr)? {
-        parser.feed(&chunk, &rid)?;
+    while let Some(chunk) = response.chunk().await.map_err(neterr).map_err(stream_error)? {
+        parser.feed(&chunk, &rid).map_err(stream_error)?;
         if parser.completed { break; }
     }
-    parser.finish()
+    parser.finish().map_err(stream_error)
 }
 
 #[cfg(test)]
@@ -662,6 +672,11 @@ mod tests {
         assert_eq!(request["input"][0]["role"],"user");
         assert!(request["instructions"].as_str().unwrap().contains("JSON"));
         assert!(request.get("temperature").is_none());
+        assert_eq!(response_body("mock", "", "Say exactly: OK", None),
+            json!({"model":"mock","input":[{"role":"user","content":"Say exactly: OK"}],"stream":true,"store":false}));
+        let failure = api_error(Some(400),Some("req_mock".into()),&json!({"error":{"code":"unsupported_parameter","message":"private"}}));
+        assert_eq!(failure.code, "unsupported_parameter");
+        assert!(!serde_json::to_string(&failure).unwrap().contains("private"));
     }
     #[test]
     fn split_sse_text_and_completed() {

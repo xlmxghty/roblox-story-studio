@@ -57,10 +57,16 @@ export function TextSettings() {
         })}>{l("Disconnect","Отключить")}</button>
       </div>)}
       {active?.connected && active.sharing && <select aria-label={l("ChatGPT model","Модель ChatGPT")} value={selected}
-        onChange={e => { settings.set("siwcAccount",active.id); settings.set("siwcModel",e.target.value); select(e.target.value); }}>
+        onChange={e => { settings.set("siwcAccount",active.id); settings.set("siwcModel",e.target.value); select(e.target.value); report(""); }}>
         <option value="">{l("Choose ChatGPT model","Выберите модель ChatGPT")}</option>
         {models.map(m => <option key={m.slug} value={m.slug}>{m.displayName}</option>)}
       </select>}
+      {active?.connected && active.sharing && <button type="button" className="btn"
+        disabled={!models.some(m => m.slug === selected)}
+        onClick={() => run(async () => {
+          const result = await siwc.generate({accountId: active.id, model: selected, system: "", prompt: "Say exactly: OK"});
+          report(result.trim() === "OK" ? "ChatGPT · OK" : l("Unexpected reply (expected OK)", "Ответ отличается от OK"));
+        })}>{l("Test ChatGPT", "Проверить ChatGPT")}</button>}
     </>}
     {busy && <small role="status">{l("Waiting for ChatGPT…","Ожидание ChatGPT…")}</small>}
     {message && <small role="alert">{message}</small>}
