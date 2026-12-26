@@ -1,7 +1,7 @@
 import type { FileSystem } from "../core/fs";
 import type { GeminiTransport } from "../core/analysis/gemini";
 import type { PiperTransport, TtsTransport } from "../core/audio/types";
-import type { PickedFile } from "../core/types";
+import type { PickedFile, PickedPoseFolder } from "../core/types";
 import type { VideoExportTransport } from "../core/video/types";
 
 export type PickKind = "script" | "images";
@@ -28,6 +28,8 @@ export interface Platform {
   projectsRoot: string;
   /** Open a native file dialog and return the files' contents. Empty array = cancelled. */
   pickFiles(kind: PickKind, multiple: boolean): Promise<PickedFile[]>;
+  /** Open a native directory picker and read recognized character pose PNGs from that folder. Null = cancelled. */
+  pickPoseFolder?(): Promise<PickedPoseFolder | null>;
   /** Open a native save-file dialog for MP4 export. Returns chosen absolute path or null if cancelled. */
   pickSaveVideoPath?(defaultPath: string): Promise<string | null>;
   revealInFinder(path: string): Promise<void>;

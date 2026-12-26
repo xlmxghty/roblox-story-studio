@@ -4,6 +4,7 @@
 
 mod gemini;
 mod piper;
+mod poses;
 mod secrets;
 mod tts;
 mod video;
@@ -37,7 +38,8 @@ pub fn run() {
             video::video_path_exists,
             video::video_export_mp4,
             video::video_cancel_export,
-            video::video_cleanup_export_job
+            video::video_cleanup_export_job,
+            poses::read_pose_folder
         ])
         .run(tauri::generate_context!())
         .expect("error while running Roblox Story Studio");

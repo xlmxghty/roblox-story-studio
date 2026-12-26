@@ -4,6 +4,7 @@ import type { AudioManifest } from "../audio/types";
 import type { BackgroundManifest } from "../backgrounds/types";
 import { basename, join, readText, writeBytesAtomic, type FileSystem } from "../fs";
 import { sha256Hex } from "../hash";
+import { posePackInputSnapshot } from "../poses";
 import type { ProjectData } from "../types";
 
 const stampFile = "renders/last-film.v1.json";
@@ -19,7 +20,12 @@ export async function movieInputs(data: ProjectData, analysis: Analysis | null, 
   return sha256Hex(JSON.stringify({
     script: data.script.textSha256, format: data.format, language: analysis?.language,
     lines: analysis?.lines.map(l => l.included ? l : { sceneBreak: l.sceneBreak }),
-    cast, images: data.characters.filter(c => images.has(c.id)).map(c => [c.id, c.image.sha256, c.cutout?.sha256]),
+    cast, images: data.characters.filter(c => images.has(c.id)).map(c => {
+      const poseSnap = posePackInputSnapshot(c.posePack);
+      return poseSnap !== undefined
+        ? [c.id, c.image.sha256, c.cutout?.sha256, poseSnap]
+        : [c.id, c.image.sha256, c.cutout?.sha256];
+    }),
     reactions: data.sceneReactions, motion: data.scenePushIns,
     locations: [...new Set(lines.map(l => l.locationId))].map(id => [id, bg?.locations[id]?.active?.sha256]),
     timing: sound.timing, model: sound.model, voices: cast.map(c => sound.characterVoices[c.id]),

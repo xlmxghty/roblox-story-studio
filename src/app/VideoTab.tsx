@@ -2,7 +2,7 @@ import { movieInputs, recordMovie } from "../core/video/movieStamp";
 import { defaultMoviePath } from "../core/projectCheck";
 import { openingMotion, pushInsByLine } from "../core/video/motion";
 import { reactionsByLine } from "../core/video/reactions";
-import { loadCharacterImage, loadHtmlImageFromBytes } from "./characterImage";
+import { loadCharacterImage, loadCharacterPosePackAssets, loadHtmlImageFromBytes } from "./characterImage";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Analysis } from "../core/analysis/types";
 import { inspectLineAudioStatus, type LineAudioStatus } from "../core/audio/cache";
@@ -16,8 +16,10 @@ import type { StoryBible } from "../core/generator/types";
 import { slugify } from "../core/repository";
 import type { ProjectData } from "../core/types";
 import { previewFrame, type LoadedImageAsset } from "../core/video/compositor";
+import { resolveSceneBeatCharacters, type CharacterPoseAssetMap } from "../core/video/characterPoses";
 import { exportProjectVideo } from "../core/video/exporter";
-import { computeFrameLayout, type LayoutCharacterInput } from "../core/video/layout";
+import { computeFrameLayout } from "../core/video/layout";
+import { posePackInputSnapshot } from "../core/poses";
 import { generateSrt } from "../core/video/srt";
 import { buildVideoTimeline, formatDurationMs } from "../core/video/timeline";
 import {
@@ -108,6 +110,7 @@ export function VideoTab(props: {
   const [backgroundFileExists, setBackgroundFileExists] = useState<Record<string, boolean>>({});
   const [bgAssets, setBgAssets] = useState<Record<string, LoadedImageAsset>>({});
   const [charAssets, setCharAssets] = useState<Record<string, LoadedImageAsset>>({});
+  const [charPoseAssets, setCharPoseAssets] = useState<Record<string, CharacterPoseAssetMap>>({});
   const [charHasAlpha, setCharHasAlpha] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -152,7 +155,13 @@ export function VideoTab(props: {
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const charSignature = useMemo(
-    () => data.characters.map((c) => `${c.id}:${c.image.sha256}:${c.cutout?.sha256 ?? ""}`).join("|"),
+    () =>
+      data.characters
+        .map(
+          (c) =>
+            `${c.id}:${c.image.sha256}:${c.cutout?.sha256 ?? ""}:${JSON.stringify(posePackInputSnapshot(c.posePack) ?? "")}`,
+        )
+        .join("|"),
     [data.characters],
   );
   const charactersRef = useRef(data.characters);
@@ -209,7 +218,8 @@ export function VideoTab(props: {
 
         const initialCharAlpha: Record<string, boolean> = {};
         for (const ch of charactersRef.current) {
-          if (!ch.cutout && ch.image.mime === "image/jpeg") {
+          const hasPoses = Boolean(ch.posePack && Object.keys(ch.posePack.poses).length > 0);
+          if (!hasPoses && !ch.cutout && ch.image.mime === "image/jpeg") {
             initialCharAlpha[ch.id] = false;
           }
         }
@@ -224,6 +234,7 @@ export function VideoTab(props: {
         setLineAudioStatuses(nextAudioStatuses);
         setBackgroundFileExists(nextBgExists);
         setCharAssets({});
+        setCharPoseAssets({});
         setCharHasAlpha(initialCharAlpha);
       })
       .catch((e) => {
@@ -272,11 +283,32 @@ export function VideoTab(props: {
           }
           revokers.push(handle.revoke);
           setCharAssets((prev) => ({ ...prev, [ch.id]: handle.asset }));
-          setCharHasAlpha((prev) => ({ ...prev, [ch.id]: handle.asset.hasAlpha }));
+          setCharHasAlpha((prev) => ({
+            ...prev,
+            [ch.id]: prev[ch.id] === true ? true : handle.asset.hasAlpha,
+          }));
         })
         .catch(() => {
           /* keep mime-based fallback */
         });
+
+      if (ch.posePack && Object.keys(ch.posePack.poses).length > 0) {
+        void loadCharacterPosePackAssets(repo, dir, ch)
+          .then((packHandle) => {
+            if (!alive) {
+              packHandle.revokeAll();
+              return;
+            }
+            revokers.push(packHandle.revokeAll);
+            setCharPoseAssets((prev) => ({ ...prev, [ch.id]: packHandle.poses }));
+            if (Object.keys(packHandle.poses).length > 0) {
+              setCharHasAlpha((prev) => ({ ...prev, [ch.id]: true }));
+            }
+          })
+          .catch(() => {
+            /* fallback to base image */
+          });
+      }
     }
 
     return () => {
@@ -334,32 +366,17 @@ export function VideoTab(props: {
     };
     if (!analysis || !currentScene || !currentLine) return empty;
 
-    const analysisCharById = new Map(analysis.characters.map((c) => [c.id, c]));
-    const projectCharById = new Map(data.characters.map((c) => [c.id, c]));
-
-    const layoutChars: LayoutCharacterInput[] = [];
-    const mappedAssets: Record<string, LoadedImageAsset | undefined> = {};
-
-    for (const charId of currentScene.characterIds) {
-      const ac = analysisCharById.get(charId);
-      if (!ac) continue;
-      const pc = ac.imageCharacterId ? projectCharById.get(ac.imageCharacterId) : undefined;
-      const loaded = pc ? charAssets[pc.id] : undefined;
-      mappedAssets[charId] = loaded;
-
-      const aspect = loaded && loaded.width > 0 && loaded.height > 0 ? loaded.width / loaded.height : undefined;
-      const hasAlpha = pc
-        ? (charHasAlpha[pc.id] ?? pc.image.mime !== "image/jpeg")
-        : true;
-
-      layoutChars.push({
-        id: charId,
-        name: ac.name,
-        hasImage: Boolean(pc),
-        hasAlpha,
-        imageAspect: aspect,
-      });
-    }
+    const { layoutChars, mappedAssets } = resolveSceneBeatCharacters({
+      sceneCharacterIds: currentScene.characterIds,
+      analysisCharacters: analysis.characters,
+      projectCharacters: data.characters,
+      charAssets,
+      charPoseAssets,
+      charHasAlpha,
+      activeSpeakerId: currentLine.speakerId,
+      emotion: currentLine.emotion,
+      isSpeech: true,
+    });
 
     const layout = computeFrameLayout({
       format: data.format,
@@ -370,7 +387,7 @@ export function VideoTab(props: {
       subtitlePosition,
     });
     return { frameLayout: layout, frameCharAssets: mappedAssets };
-  }, [analysis, currentScene, currentLine, data.format, data.characters, charAssets, charHasAlpha, subtitlePosition]);
+  }, [analysis, currentScene, currentLine, data.format, data.characters, charAssets, charPoseAssets, charHasAlpha, subtitlePosition]);
 
   // Draw live preview frame on HTML5 <canvas>.
   useEffect(() => {
@@ -460,6 +477,7 @@ export function VideoTab(props: {
     const tempRevokers: (() => void)[] = [];
     const resolvedBgAssets: Record<string, LoadedImageAsset> = { ...bgAssets };
     const resolvedCharAssets: Record<string, LoadedImageAsset> = { ...charAssets };
+    const resolvedCharPoseAssets: Record<string, CharacterPoseAssetMap> = { ...charPoseAssets };
     const resolvedCharHasAlpha: Record<string, boolean> = { ...charHasAlpha };
 
     if (analysis && hasRealCanvas2d()) {
@@ -488,16 +506,32 @@ export function VideoTab(props: {
       for (const ch of data.characters) {
         if (!neededProjCharIds.has(ch.id)) continue;
         const existing = resolvedCharAssets[ch.id];
-        if (existing && existing.width > 0 && existing.height > 0) continue;
-        loadJobs.push(
-          loadCharacterImage(repo, dir, ch)
-            .then((handle) => {
-              tempRevokers.push(handle.revoke);
-              resolvedCharAssets[ch.id] = handle.asset;
-              resolvedCharHasAlpha[ch.id] = handle.asset.hasAlpha;
-            })
-            .catch(() => undefined),
-        );
+        if (!existing || existing.width <= 0 || existing.height <= 0) {
+          loadJobs.push(
+            loadCharacterImage(repo, dir, ch)
+              .then((handle) => {
+                tempRevokers.push(handle.revoke);
+                resolvedCharAssets[ch.id] = handle.asset;
+                if (resolvedCharHasAlpha[ch.id] !== true) {
+                  resolvedCharHasAlpha[ch.id] = handle.asset.hasAlpha;
+                }
+              })
+              .catch(() => undefined),
+          );
+        }
+        if (ch.posePack && Object.keys(ch.posePack.poses).length > 0 && !resolvedCharPoseAssets[ch.id]) {
+          loadJobs.push(
+            loadCharacterPosePackAssets(repo, dir, ch)
+              .then((packHandle) => {
+                tempRevokers.push(packHandle.revokeAll);
+                resolvedCharPoseAssets[ch.id] = packHandle.poses;
+                if (Object.keys(packHandle.poses).length > 0) {
+                  resolvedCharHasAlpha[ch.id] = true;
+                }
+              })
+              .catch(() => undefined),
+          );
+        }
       }
       if (loadJobs.length > 0) {
         await Promise.all(loadJobs);
@@ -507,12 +541,13 @@ export function VideoTab(props: {
     return {
       bgAssets: resolvedBgAssets,
       charAssets: resolvedCharAssets,
+      charPoseAssets: resolvedCharPoseAssets,
       charHasAlpha: resolvedCharHasAlpha,
       revokeAll: () => {
         for (const revoke of tempRevokers) revoke();
       },
     };
-  }, [analysis, bgAssets, charAssets, charHasAlpha, backgroundManifest, repo, dir, data.characters]);
+  }, [analysis, bgAssets, charAssets, charPoseAssets, charHasAlpha, backgroundManifest, repo, dir, data.characters]);
 
   async function onExportMp4() {
     if (!analysis || !platform.videoExport) return;
@@ -545,6 +580,7 @@ export function VideoTab(props: {
         transport: platform.videoExport,
         bgAssets: resolved.bgAssets,
         charAssets: resolved.charAssets,
+        charPoseAssets: resolved.charPoseAssets,
         charHasAlpha: resolved.charHasAlpha,
         missingBackgroundLabel: t("videoMissingBgCanvas"),
         signal: ctrl.signal,
@@ -618,6 +654,7 @@ export function VideoTab(props: {
           backgroundFileExists={backgroundFileExists}
           bgAssets={bgAssets}
           charAssets={charAssets}
+          charPoseAssets={charPoseAssets}
           charHasAlpha={charHasAlpha}
           ffmpegStatus={ffmpegStatus}
           onRecheckFfmpeg={checkFfmpeg}

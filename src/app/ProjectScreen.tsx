@@ -2,15 +2,24 @@ import { ProjectCheck } from "./ProjectCheck";
 import { YouTubeTab } from "./YouTubeTab";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnalysisCancelled, DEFAULT_GEMINI_MODEL } from "../core/analysis/gemini";
+import { EMOTIONS, type Emotion } from "../core/analysis/types";
 import { generateStoryScript } from "../core/generator/engine";
 import type { ChapterManifest } from "../core/chapters/types";
 import type { StoryBibleState } from "../core/generator/types";
 import { assertValidImage } from "../core/images";
-import { join } from "../core/fs";
+import { basename, join } from "../core/fs";
+import {
+  CHARACTER_POSE_KEYS,
+  filterRecognizedPoseFiles,
+  isCharacterPoseKey,
+  resolveCharacterPoseKey,
+  type CharacterPoseKey,
+} from "../core/poses";
 import { importScriptFile } from "../core/textImport";
 import type { Character, LoadedProject, ProjectData } from "../core/types";
+import type { Key } from "../i18n";
 import { useApp } from "./context";
-import { isTransparentPng, loadCharacterImage } from "./characterImage";
+import { isTransparentPng, loadCharacterImage, loadCharacterPosePackAssets } from "./characterImage";
 import { useProjectImage } from "./hooks";
 import { Segmented } from "./Segmented";
 import { baseName } from "./NewProjectScreen";
@@ -22,41 +31,131 @@ import { VideoTab } from "./VideoTab";
 
 type SaveState = "saved" | "saving" | "unsaved" | "error";
 
+const POSE_NAME_KEY: Record<CharacterPoseKey, Key> = {
+  neutral: "poseName_neutral",
+  speaking: "poseName_speaking",
+  angry: "poseName_angry",
+  confused: "poseName_confused",
+  surprised: "poseName_surprised",
+  pointing: "poseName_pointing",
+  sad: "poseName_sad",
+  thinking: "poseName_thinking",
+  hello: "poseName_hello",
+};
+
+const EMOTION_LABEL_KEY: Record<Emotion, Key> = {
+  neutral: "emoNeutral",
+  happy: "emoHappy",
+  sad: "emoSad",
+  angry: "emoAngry",
+  surprised: "emoSurprised",
+  scared: "emoScared",
+  excited: "emoExcited",
+  thoughtful: "emoThoughtful",
+};
+
 function CharacterCard(props: {
   dir: string;
   c: Character;
   onRename: (name: string) => void;
   onCutout: (clear: boolean) => void;
+  onImportPoseFolder: () => void;
+  onClearPosePack: () => void;
+  onUpdatePoseSettings: (patch: {
+    fixedPose?: CharacterPoseKey | null;
+    emotionOverride?: { emotion: Emotion; pose: CharacterPoseKey | null };
+    resetManual?: boolean;
+  }) => void;
   onReplace: () => void;
   onRemove: () => void;
 }) {
   const { t, repo } = useApp();
   const { c } = props;
+  const posePack = c.posePack;
+  const availablePoses = CHARACTER_POSE_KEYS.filter((k) => Boolean(posePack?.poses[k]));
   const originalUrl = useProjectImage(props.dir, c.cutout ? undefined : c.image.file, c.image.mime);
-  const [preview, setPreview] = useState<string | null>(null);
+  const [cutoutPreview, setCutoutPreview] = useState<string | null>(null);
+  const [poseUrls, setPoseUrls] = useState<Partial<Record<CharacterPoseKey, string>>>({});
+  const [inspectedPose, setInspectedPose] = useState<CharacterPoseKey | null>(null);
+
   useEffect(() => {
     if (!c.cutout) return;
     let alive = true;
     let revoke: (() => void) | undefined;
-    setPreview(null);
+    setCutoutPreview(null);
     void loadCharacterImage(repo, props.dir, c).then((handle) => {
       if (!alive) return handle.revoke();
       revoke = handle.revoke;
-      setPreview(handle.asset.element.src);
+      setCutoutPreview(handle.asset.element.src);
     }).catch(() => { /* Both images unavailable. */ });
     return () => {
       alive = false;
       revoke?.();
     };
   }, [repo, props.dir, c]);
-  const url = c.cutout ? preview : originalUrl;
+
+  useEffect(() => {
+    if (!posePack || availablePoses.length === 0) {
+      setPoseUrls({});
+      setInspectedPose(null);
+      return;
+    }
+    let alive = true;
+    let revokeAll: (() => void) | undefined;
+    void loadCharacterPosePackAssets(repo, props.dir, c)
+      .then((handle) => {
+        if (!alive) {
+          handle.revokeAll();
+          return;
+        }
+        revokeAll = handle.revokeAll;
+        const urls: Partial<Record<CharacterPoseKey, string>> = {};
+        for (const k of CHARACTER_POSE_KEYS) {
+          const asset = handle.poses[k];
+          if (asset) urls[k] = asset.element.src;
+        }
+        setPoseUrls(urls);
+      })
+      .catch(() => {
+        if (alive) setPoseUrls({});
+      });
+    return () => {
+      alive = false;
+      revokeAll?.();
+    };
+  }, [repo, props.dir, c, posePack, availablePoses.length]);
+
+  useEffect(() => {
+    if (inspectedPose && !posePack?.poses[inspectedPose]) {
+      setInspectedPose(null);
+    }
+  }, [inspectedPose, posePack]);
+
+  const baseUrl = c.cutout ? cutoutPreview : originalUrl;
+  const defaultCardPose: CharacterPoseKey | null = posePack
+    ? posePack.fixedPose && posePack.poses[posePack.fixedPose]
+      ? posePack.fixedPose
+      : posePack.poses.neutral
+        ? "neutral"
+        : posePack.poses.speaking
+          ? "speaking"
+          : (availablePoses[0] ?? null)
+    : null;
+  const activePoseKey = inspectedPose && posePack?.poses[inspectedPose] ? inspectedPose : defaultCardPose;
+  const url = (activePoseKey ? poseUrls[activePoseKey] : undefined) ?? baseUrl;
+
   const [name, setName] = useState(c.name);
   useEffect(() => setName(c.name), [c.name]);
   const commit = () => {
     if (name.trim() !== c.name) props.onRename(name);
   };
+
+  const hasManualPoseSettings = Boolean(
+    posePack && (posePack.fixedPose || (posePack.overrides && Object.keys(posePack.overrides).length > 0)),
+  );
+
   return (
-    <div className="card char-card">
+    <div className="card char-card" data-testid={`char-card-${c.id}`}>
       <div className="char-img">{url && <img src={url} alt={c.name} />}</div>
       <div className="card-body">
         <input
@@ -71,7 +170,117 @@ function CharacterCard(props: {
         </p>
         {c.previousImages.length > 0 && <p className="muted small">{t("previousImagesKept", { n: c.previousImages.length })}</p>}
         {c.cutout && <p className="small">PNG · {c.cutout.originalName}</p>}
+
+        {posePack && availablePoses.length > 0 && (
+          <div className="pose-pack-box" data-testid={`pose-pack-${c.id}`}>
+            <div className="row wrap" style={{ marginTop: 4 }}>
+              <span className="badge">{t("posePackSummary", { count: availablePoses.length })}</span>
+              {posePack.folderName && (
+                <span className="badge muted">{t("posePackFolderBadge", { folder: posePack.folderName })}</span>
+              )}
+            </div>
+
+            <div className="pose-thumb-grid" role="list" aria-label={t("posePackSummary", { count: availablePoses.length })}>
+              {availablePoses.map((poseKey) => {
+                const thumbUrl = poseUrls[poseKey];
+                const isCurrent = activePoseKey === poseKey;
+                return (
+                  <button
+                    key={poseKey}
+                    type="button"
+                    className={isCurrent ? "pose-thumb active" : "pose-thumb"}
+                    title={t(POSE_NAME_KEY[poseKey])}
+                    aria-pressed={isCurrent}
+                    onClick={() => setInspectedPose((prev) => (prev === poseKey ? null : poseKey))}
+                  >
+                    <span className="pose-thumb-img">
+                      {thumbUrl ? <img src={thumbUrl} alt={poseKey} /> : <span className="small muted">PNG</span>}
+                    </span>
+                    <span className="pose-thumb-label">{poseKey}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <label className="field" style={{ marginBottom: 8, marginTop: 6 }}>
+              <span className="small">{t("poseModeLabel")}</span>
+              <select
+                aria-label={`${t("poseModeLabel")}: ${c.name}`}
+                value={posePack.fixedPose ?? ""}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  props.onUpdatePoseSettings({ fixedPose: isCharacterPoseKey(val) ? val : null });
+                }}
+              >
+                <option value="">{t("poseModeAuto")}</option>
+                {availablePoses.map((poseKey) => (
+                  <option key={poseKey} value={poseKey}>
+                    {t("poseFixedPrefix", { pose: poseKey })}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <details className="pose-details">
+              <summary>{t("posePackManageSummary", { count: availablePoses.length })}</summary>
+              <div className="pose-emotion-list">
+                {EMOTIONS.map((emo) => {
+                  const packWithoutOverride = {
+                    ...posePack,
+                    fixedPose: null,
+                    overrides: undefined,
+                  };
+                  const autoResolved = resolveCharacterPoseKey({ posePack: packWithoutOverride }, { isSpeaking: true, emotion: emo });
+                  const autoLabel = autoResolved ?? t("poseFallbackBase");
+                  const currentOverride = posePack.overrides?.[emo] ?? "";
+                  return (
+                    <label key={emo} className="pose-emotion-row">
+                      <span className="small">{t(EMOTION_LABEL_KEY[emo])}</span>
+                      <select
+                        aria-label={`${t("poseEmotionMapTitle")} ${c.name}: ${t(EMOTION_LABEL_KEY[emo])}`}
+                        value={currentOverride}
+                        disabled={Boolean(posePack.fixedPose)}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          props.onUpdatePoseSettings({
+                            emotionOverride: { emotion: emo, pose: isCharacterPoseKey(v) ? v : null },
+                          });
+                        }}
+                      >
+                        <option value="">{t("poseAutoOption", { resolved: autoLabel })}</option>
+                        {availablePoses.map((poseKey) => (
+                          <option key={poseKey} value={poseKey}>
+                            {poseKey}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  );
+                })}
+              </div>
+              {hasManualPoseSettings && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ marginTop: 8 }}
+                  onClick={() => props.onUpdatePoseSettings({ resetManual: true })}
+                >
+                  {t("poseResetManualBtn")}
+                </button>
+              )}
+            </details>
+          </div>
+        )}
+
         <div className="row" style={{ flexWrap: "wrap" }}>
+          <button className="btn" onClick={props.onImportPoseFolder}>
+            {posePack ? t("replacePoseFolder") : t("importPoseFolder")}
+          </button>
+          {posePack && (
+            <button className="btn" onClick={props.onClearPosePack}>
+              {t("clearPosePack")}
+            </button>
+          )}
           <button className="btn" onClick={() => props.onCutout(false)}>{t("importCutout")}</button>
           {c.cutout && <button className="btn" onClick={() => props.onCutout(true)}>{t("useOriginal")}</button>}
           <button className="btn" onClick={props.onReplace}>
@@ -120,6 +329,7 @@ export function ProjectScreen(props: {
   }, [guided, data?.id, stage, tab, platform]);
   const [save, setSave] = useState<SaveState>("saved");
   const [message, setMessage] = useState<string | null>(null);
+  const [poseNotice, setPoseNotice] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [bibleState, setBibleState] = useState<StoryBibleState | null>(null);
   const [chapterManifest, setChapterManifest] = useState<ChapterManifest | null>(null);
@@ -253,6 +463,78 @@ export function ProjectScreen(props: {
         return;
       }
       setData(await repo.setCharacterCutout(dir, c.id, file));
+    });
+  }
+
+  async function importPoseFolder(c: Character) {
+    await guard(async () => {
+      setPoseNotice(null);
+      const picked = platform.pickPoseFolder
+        ? await platform.pickPoseFolder()
+        : await (async () => {
+            const files = await platform.pickFiles("images", true);
+            return files.length > 0 ? { folderName: "", files } : null;
+          })();
+      if (!picked) return;
+
+      const { recognized } = filterRecognizedPoseFiles(picked.files);
+      if (recognized.length === 0) {
+        setMessage(t("poseFolderEmpty"));
+        return;
+      }
+
+      const validFiles: typeof picked.files = [];
+      let skipped = 0;
+      for (const { file } of recognized) {
+        try {
+          if (
+            assertValidImage(file.name, file.bytes).ext === "png" &&
+            (await isTransparentPng(file.bytes).catch(() => false))
+          ) {
+            validFiles.push({ name: basename(file.name), bytes: file.bytes });
+          } else {
+            skipped += 1;
+          }
+        } catch {
+          skipped += 1;
+        }
+      }
+
+      if (validFiles.length === 0) {
+        setMessage(t("poseFolderEmpty"));
+        return;
+      }
+
+      setData(
+        await repo.setCharacterPosePack(dir, c.id, {
+          folderName: picked.folderName,
+          files: validFiles,
+        }),
+      );
+      if (skipped > 0) {
+        setPoseNotice(t("poseFolderSkippedNotice", { imported: validFiles.length, skipped }));
+      }
+    });
+  }
+
+  async function clearPosePack(c: Character) {
+    if (!(await confirm(t("clearPosePackConfirm", { name: c.name })))) return;
+    await guard(async () => {
+      setPoseNotice(null);
+      setData(await repo.setCharacterPosePack(dir, c.id, null));
+    });
+  }
+
+  async function updatePoseSettings(
+    c: Character,
+    patch: {
+      fixedPose?: CharacterPoseKey | null;
+      emotionOverride?: { emotion: Emotion; pose: CharacterPoseKey | null };
+      resetManual?: boolean;
+    },
+  ) {
+    await guard(async () => {
+      setData(await repo.updateCharacterPoseSettings(dir, c.id, patch));
     });
   }
 
@@ -438,6 +720,7 @@ export function ProjectScreen(props: {
         </div>
       )}
       {message && <p className="error" role="alert">{message}</p>}
+      {poseNotice && <p className="notice" role="status">{poseNotice}</p>}
 
       <div className="row wrap" style={{ marginBottom: 8 }}>
         <button className="btn" aria-pressed={guided} onClick={() => {
@@ -577,6 +860,9 @@ export function ProjectScreen(props: {
                 c={c}
                 onRename={(name) => void guard(async () => setData(await repo.renameCharacter(dir, c.id, name)))}
                 onCutout={(clear) => void changeCutout(c, clear)}
+                onImportPoseFolder={() => void importPoseFolder(c)}
+                onClearPosePack={() => void clearPosePack(c)}
+                onUpdatePoseSettings={(patch) => void updatePoseSettings(c, patch)}
                 onReplace={() => void replaceImage(c)}
                 onRemove={() => void removeCharacter(c)}
               />

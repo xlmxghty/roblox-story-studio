@@ -2,7 +2,15 @@ import { basename, join, readText, writeBytesAtomic, writeText, type FileSystem 
 import { sha256Hex } from "./hash";
 import { assertValidImage } from "./images";
 import { scriptExtension } from "./textImport";
-import type { Analysis } from "./analysis/types";
+import type { Analysis, Emotion } from "./analysis/types";
+import {
+  CHARACTER_POSE_KEYS,
+  filterRecognizedPoseFiles,
+  isCharacterPoseKey,
+  type CharacterEmotionPoseOverrides,
+  type CharacterPoseFiles,
+  type CharacterPoseKey,
+} from "./poses";
 import type { AudioManifest } from "./audio/types";
 import type { AudioQueueState } from "./audio/queue";
 import type { BackgroundManifest } from "./backgrounds/types";
@@ -43,6 +51,7 @@ const SUBDIRS = [
   "script",
   "characters/originals",
   "characters/cutouts",
+  "characters/poses",
   "backgrounds",
   "audio",
   "subtitles",
@@ -786,6 +795,129 @@ export class ProjectRepository {
         file: rel, mime: "image/png", sha256, bytes: file.bytes.length,
         originalName: basename(file.name), addedAt: this.iso(),
       };
+    });
+  }
+
+  /**
+   * Copies a validated transparent PNG pose pack into `characters/poses/<sha256>.png` for a specific character,
+   * or clears `posePack` when `input` is `null`. Never stores external paths.
+   */
+  async setCharacterPosePack(
+    dir: string,
+    characterId: string,
+    input: {
+      folderName?: string;
+      files: PickedFile[];
+      overrides?: CharacterEmotionPoseOverrides;
+      fixedPose?: CharacterPoseKey | null;
+    } | null,
+  ): Promise<ProjectData> {
+    return this.update(dir, async (d) => {
+      const c = d.characters.find((x) => x.id === characterId);
+      if (!c) return;
+      if (!input) {
+        delete c.posePack;
+        return;
+      }
+      const { recognized } = filterRecognizedPoseFiles(input.files);
+      if (recognized.length === 0) {
+        throw new Error("No recognized pose PNG files in folder");
+      }
+      for (const { file } of recognized) {
+        if (assertValidImage(file.name, file.bytes).ext !== "png") {
+          throw new Error(`Expected PNG pose file: ${file.name}`);
+        }
+      }
+      await this.fs.mkdirp(join(dir, "characters/poses"));
+      const ts = this.iso();
+      const poses: CharacterPoseFiles = {};
+      for (const { key, file } of recognized) {
+        const sha256 = await sha256Hex(file.bytes);
+        const rel = `characters/poses/${sha256}.png`;
+        const abs = join(dir, rel);
+        if (!(await this.fs.exists(abs))) {
+          await writeBytesAtomic(this.fs, abs, file.bytes);
+        } else if ((await sha256Hex(await this.fs.readBytes(abs))) !== sha256) {
+          throw new Error("PNG checksum mismatch");
+        }
+        poses[key] = {
+          file: rel,
+          mime: "image/png",
+          sha256,
+          bytes: file.bytes.length,
+          originalName: basename(file.name),
+          addedAt: ts,
+        };
+      }
+
+      const validKeys = new Set<CharacterPoseKey>(CHARACTER_POSE_KEYS.filter((k) => Boolean(poses[k])));
+      const overrides: CharacterEmotionPoseOverrides = {};
+      const srcOverrides = input.overrides ?? c.posePack?.overrides;
+      if (srcOverrides) {
+        for (const [emo, poseKey] of Object.entries(srcOverrides)) {
+          if (isCharacterPoseKey(poseKey) && validKeys.has(poseKey)) {
+            overrides[emo as Emotion] = poseKey;
+          }
+        }
+      }
+      const rawFixed = input.fixedPose !== undefined ? input.fixedPose : c.posePack?.fixedPose;
+      const fixedPose = rawFixed && isCharacterPoseKey(rawFixed) && validKeys.has(rawFixed) ? rawFixed : null;
+      const cleanFolder = input.folderName ? basename(input.folderName).trim() : undefined;
+
+      c.posePack = {
+        ...(cleanFolder ? { folderName: cleanFolder } : {}),
+        poses,
+        ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
+        ...(fixedPose ? { fixedPose } : {}),
+        addedAt: ts,
+      };
+    });
+  }
+
+  /**
+   * Updates manual pose selection or per-emotion mapping overrides for an existing character pose pack,
+   * or resets all manual overrides back to automatic emotion matching (`resetOverrides: true`).
+   */
+  updateCharacterPoseSettings(
+    dir: string,
+    characterId: string,
+    patch: {
+      fixedPose?: CharacterPoseKey | null;
+      emotionOverride?: { emotion: Emotion; pose: CharacterPoseKey | null };
+      resetManual?: boolean;
+    },
+  ): Promise<ProjectData> {
+    return this.update(dir, (d) => {
+      const c = d.characters.find((x) => x.id === characterId);
+      const pack = c?.posePack;
+      if (!c || !pack) return;
+      if (patch.resetManual) {
+        delete pack.overrides;
+        delete pack.fixedPose;
+        return;
+      }
+      const validKeys = new Set<CharacterPoseKey>(CHARACTER_POSE_KEYS.filter((k) => Boolean(pack.poses[k])));
+      if (patch.fixedPose !== undefined) {
+        if (patch.fixedPose && validKeys.has(patch.fixedPose)) {
+          pack.fixedPose = patch.fixedPose;
+        } else {
+          delete pack.fixedPose;
+        }
+      }
+      if (patch.emotionOverride) {
+        const { emotion, pose } = patch.emotionOverride;
+        const nextOverrides: CharacterEmotionPoseOverrides = { ...(pack.overrides ?? {}) };
+        if (pose && validKeys.has(pose)) {
+          nextOverrides[emotion] = pose;
+        } else {
+          delete nextOverrides[emotion];
+        }
+        if (Object.keys(nextOverrides).length > 0) {
+          pack.overrides = nextOverrides;
+        } else {
+          delete pack.overrides;
+        }
+      }
     });
   }
 

@@ -11,7 +11,7 @@ import {
   type TtsRequest,
   type TtsTransport,
 } from "../../src/core/audio/types";
-import type { PickedFile } from "../../src/core/types";
+import type { PickedFile, PickedPoseFolder } from "../../src/core/types";
 import {
   VideoExportError,
   type FfmpegStatus,
@@ -24,6 +24,7 @@ import { nodeFs } from "./nodeFs";
 
 export interface FakePlatform extends Platform {
   queue: PickedFile[][];
+  poseFolderQueue: (PickedPoseFolder | null)[];
   secretStore: Map<string, string>;
   settingStore: Map<string, string>;
   geminiCalls: { model: string; prompt: string }[];
@@ -91,6 +92,7 @@ export function fakePlatform(root: string): FakePlatform {
     projectsRoot: root,
     autosaveMs: 40,
     queue: [],
+    poseFolderQueue: [],
     secretStore,
     settingStore,
     geminiCalls,
@@ -118,6 +120,9 @@ export function fakePlatform(root: string): FakePlatform {
     videoExportCleanedIds: [],
     async pickFiles(_k: PickKind) {
       return p.queue.shift() ?? [];
+    },
+    async pickPoseFolder() {
+      return p.poseFolderQueue.shift() ?? null;
     },
     async pickSaveVideoPath(defaultPath: string) {
       if (p.saveVideoPathQueue.length > 0) {

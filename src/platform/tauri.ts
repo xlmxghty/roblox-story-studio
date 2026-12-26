@@ -25,7 +25,7 @@ import {
   type TtsTransport,
 } from "../core/audio/types";
 import { basename, join, type DirEntry, type FileSystem } from "../core/fs";
-import type { PickedFile } from "../core/types";
+import type { PickedFile, PickedPoseFolder } from "../core/types";
 import {
   VideoExportError,
   type FfmpegStatus,
@@ -313,6 +313,20 @@ export async function createTauriPlatform(): Promise<Platform> {
       const files: PickedFile[] = [];
       for (const p of paths) files.push({ name: basename(p), bytes: await readFile(p) });
       return files;
+    },
+    async pickPoseFolder(): Promise<PickedPoseFolder | null> {
+      const picked = await open({ multiple: false, directory: true });
+      if (picked === null) return null;
+      const dirPath = Array.isArray(picked) ? picked[0] : picked;
+      if (!dirPath) return null;
+      const raw = await invoke<{ folderName: string; files: { name: string; bytes: number[] }[] }>(
+        "read_pose_folder",
+        { dir: dirPath },
+      );
+      return {
+        folderName: raw.folderName,
+        files: raw.files.map((f) => ({ name: f.name, bytes: new Uint8Array(f.bytes) })),
+      };
     },
     async pickSaveVideoPath(defaultPath: string): Promise<string | null> {
       const chosen = await save({

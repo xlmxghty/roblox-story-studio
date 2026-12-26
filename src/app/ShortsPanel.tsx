@@ -31,8 +31,9 @@ import type {
 } from "../core/shorts/types";
 import type { ProjectData } from "../core/types";
 import { previewFrame, type LoadedImageAsset } from "../core/video/compositor";
+import { resolveSceneBeatCharacters, type CharacterPoseAssetMap } from "../core/video/characterPoses";
 import { exportProjectVideo } from "../core/video/exporter";
-import { computeFrameLayout, type LayoutCharacterInput } from "../core/video/layout";
+import { computeFrameLayout } from "../core/video/layout";
 import { generateSrt } from "../core/video/srt";
 import { formatDurationMs } from "../core/video/timeline";
 import {
@@ -133,12 +134,14 @@ export function ShortsPanel(props: {
   backgroundFileExists: Record<string, boolean>;
   bgAssets: Record<string, LoadedImageAsset>;
   charAssets: Record<string, LoadedImageAsset>;
+  charPoseAssets: Record<string, CharacterPoseAssetMap>;
   charHasAlpha: Record<string, boolean>;
   ffmpegStatus: FfmpegStatus | null;
   onRecheckFfmpeg: () => Promise<void>;
   ensureExportAssets: () => Promise<{
     bgAssets: Record<string, LoadedImageAsset>;
     charAssets: Record<string, LoadedImageAsset>;
+    charPoseAssets: Record<string, CharacterPoseAssetMap>;
     charHasAlpha: Record<string, boolean>;
     revokeAll: () => void;
   }>;
@@ -160,6 +163,7 @@ export function ShortsPanel(props: {
     backgroundFileExists,
     bgAssets,
     charAssets,
+    charPoseAssets,
     charHasAlpha,
     ffmpegStatus,
     onRecheckFfmpeg,
@@ -379,27 +383,17 @@ export function ShortsPanel(props: {
       frameCharAssets: {} as Record<string, LoadedImageAsset | undefined>,
     };
     if (!analysis || !currentScene || !currentLine) return empty;
-    const analysisCharById = new Map(analysis.characters.map((c) => [c.id, c]));
-    const projectCharById = new Map(data.characters.map((c) => [c.id, c]));
-    const layoutChars: LayoutCharacterInput[] = [];
-    const mappedAssets: Record<string, LoadedImageAsset | undefined> = {};
-
-    for (const charId of currentScene.characterIds) {
-      const ac = analysisCharById.get(charId);
-      if (!ac) continue;
-      const pc = ac.imageCharacterId ? projectCharById.get(ac.imageCharacterId) : undefined;
-      const loaded = pc ? charAssets[pc.id] : undefined;
-      mappedAssets[charId] = loaded;
-      const aspect = loaded && loaded.width > 0 && loaded.height > 0 ? loaded.width / loaded.height : undefined;
-      const hasAlpha = pc ? (charHasAlpha[pc.id] ?? pc.image.mime !== "image/jpeg") : true;
-      layoutChars.push({
-        id: charId,
-        name: ac.name,
-        hasImage: Boolean(pc),
-        hasAlpha,
-        imageAspect: aspect,
-      });
-    }
+    const { layoutChars, mappedAssets } = resolveSceneBeatCharacters({
+      sceneCharacterIds: currentScene.characterIds,
+      analysisCharacters: analysis.characters,
+      projectCharacters: data.characters,
+      charAssets,
+      charPoseAssets,
+      charHasAlpha,
+      activeSpeakerId: currentLine.speakerId,
+      emotion: currentLine.emotion,
+      isSpeech: true,
+    });
 
     const layout = computeFrameLayout({
       format: "9:16",
@@ -410,7 +404,7 @@ export function ShortsPanel(props: {
       subtitlePosition,
     });
     return { frameLayout: layout, frameCharAssets: mappedAssets };
-  }, [analysis, currentScene, currentLine, data.characters, charAssets, charHasAlpha, subtitlePosition]);
+  }, [analysis, currentScene, currentLine, data.characters, charAssets, charPoseAssets, charHasAlpha, subtitlePosition]);
 
   useEffect(() => {
     if (mode !== "trailer") return;
@@ -533,6 +527,7 @@ export function ShortsPanel(props: {
         transport: platform.videoExport,
         bgAssets: resolved.bgAssets,
         charAssets: resolved.charAssets,
+        charPoseAssets: resolved.charPoseAssets,
         charHasAlpha: resolved.charHasAlpha,
         missingBackgroundLabel: t("videoMissingBgCanvas"),
         signal: ctrl.signal,

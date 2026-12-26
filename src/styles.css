@@ -56,6 +56,17 @@ input:focus, textarea:focus, .btn:focus-visible { outline: 2px solid var(--accen
 .char-img { height: 200px; background: repeating-conic-gradient(var(--side) 0% 25%, var(--panel) 0% 50%) 50% / 16px 16px; display: flex; align-items: center; justify-content: center; }
 .char-img img { max-width: 100%; max-height: 100%; object-fit: contain; }
 .char-card .row { margin-top: 8px; }
+.pose-pack-box { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.pose-thumb-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(62px, 1fr)); gap: 6px; margin-top: 8px; }
+.pose-thumb { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 4px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font: inherit; cursor: pointer; }
+.pose-thumb:hover { border-color: var(--accent); }
+.pose-thumb.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); background: var(--panel); }
+.pose-thumb-img { width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; }
+.pose-thumb-img img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.pose-thumb-label { font-size: 10px; color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pose-details { margin-top: 6px; }
+.pose-emotion-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.pose-emotion-row { display: grid; grid-template-columns: 1fr 1.2fr; gap: 6px; align-items: center; }
 .project-head { display: flex; gap: 12px; align-items: center; margin-bottom: 14px; }
 .title-input { font-size: 18px; font-weight: 700; flex: 1; }
 .save-state { font-size: 12px; color: var(--muted); white-space: nowrap; } .save-state.error { color: var(--danger); }

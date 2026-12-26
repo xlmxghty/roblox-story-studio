@@ -4,7 +4,8 @@ import type { Analysis } from "../analysis/types";
 import { join, type FileSystem } from "../fs";
 import type { ProjectData } from "../types";
 import { renderVideoFrame, type LoadedImageAsset } from "./compositor";
-import { computeFrameLayout, type LayoutCharacterInput } from "./layout";
+import { resolveSceneBeatCharacters, type CharacterPoseAssetMap } from "./characterPoses";
+import { computeFrameLayout } from "./layout";
 import {
   VideoExportError,
   type SubtitlePosition,
@@ -147,6 +148,8 @@ export interface ExportProjectVideoOptions {
   bgAssets: Record<string, LoadedImageAsset>;
   /** Preloaded character images (projectCharacterId -> image) for the Canvas compositor. */
   charAssets: Record<string, LoadedImageAsset>;
+  /** Optional preloaded character pose packs (projectCharacterId -> poseKey -> image). */
+  charPoseAssets?: Record<string, CharacterPoseAssetMap>;
   /** Pre-detected character alpha transparency flags (projectCharacterId -> boolean). */
   charHasAlpha: Record<string, boolean>;
   missingBackgroundLabel?: string;
@@ -185,6 +188,7 @@ export async function exportProjectVideo(opts: ExportProjectVideoOptions): Promi
     transport,
     bgAssets,
     charAssets,
+    charPoseAssets,
     charHasAlpha,
     missingBackgroundLabel,
     signal,
@@ -217,8 +221,6 @@ export async function exportProjectVideo(opts: ExportProjectVideoOptions): Promi
 
   const motions = pushInsByLine(project, analysis);
   const reactions = reactionsByLine(project, analysis);
-  const analysisCharById = new Map(analysis.characters.map((c) => [c.id, c]));
-  const projectCharById = new Map(project.characters.map((c) => [c.id, c]));
 
   let reusableCanvas: HTMLCanvasElement | null = null;
   const defaultRenderSegment = async (seg: VideoExportSegmentSpec, step?: number): Promise<Uint8Array> => {
@@ -229,25 +231,17 @@ export async function exportProjectVideo(opts: ExportProjectVideoOptions): Promi
     }
     const line = timeline.lines[seg.lineIndex]!;
     const scene = timeline.scenes[line.sceneIndex]!;
-    const layoutChars: LayoutCharacterInput[] = [];
-    const mappedAssets: Record<string, LoadedImageAsset | undefined> = {};
-
-    for (const charId of scene.characterIds) {
-      const ac = analysisCharById.get(charId);
-      if (!ac) continue;
-      const pc = ac.imageCharacterId ? projectCharById.get(ac.imageCharacterId) : undefined;
-      const loaded = pc ? charAssets[pc.id] : undefined;
-      mappedAssets[charId] = loaded;
-      const aspect = loaded && loaded.width > 0 && loaded.height > 0 ? loaded.width / loaded.height : undefined;
-      const hasAlpha = pc ? (charHasAlpha[pc.id] ?? pc.image.mime !== "image/jpeg") : true;
-      layoutChars.push({
-        id: charId,
-        name: ac.name,
-        hasImage: Boolean(pc),
-        hasAlpha,
-        imageAspect: aspect,
-      });
-    }
+    const { layoutChars, mappedAssets } = resolveSceneBeatCharacters({
+      sceneCharacterIds: scene.characterIds,
+      analysisCharacters: analysis.characters,
+      projectCharacters: project.characters,
+      charAssets,
+      charPoseAssets,
+      charHasAlpha,
+      activeSpeakerId: seg.isSpeech ? line.speakerId : null,
+      emotion: seg.isSpeech ? line.emotion : null,
+      isSpeech: seg.isSpeech,
+    });
 
     const layout = computeFrameLayout({
       format: timeline.format,

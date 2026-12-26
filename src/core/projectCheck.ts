@@ -38,8 +38,21 @@ export async function checkProject(repo: ProjectRepository, fs: FileSystem, dir:
   const broken: string[] = [];
   for (const actor of actors) {
     const avatar = data.characters.find(c => c.id === actor.imageCharacterId);
-    if (!avatar) unlinked.push(actor.name);
-    else if (!(avatar.cutout && await exists(avatar.cutout.file)) && !await exists(avatar.image.file)) broken.push(actor.name);
+    if (!avatar) {
+      unlinked.push(actor.name);
+      continue;
+    }
+    const poseFiles = Object.values(avatar.posePack?.poses ?? {}).filter((img): img is NonNullable<typeof img> => Boolean(img));
+    let hasValidPose = false;
+    for (const pf of poseFiles) {
+      if (await exists(pf.file)) {
+        hasValidPose = true;
+        break;
+      }
+    }
+    if (!hasValidPose && !(avatar.cutout && await exists(avatar.cutout.file)) && !await exists(avatar.image.file)) {
+      broken.push(actor.name);
+    }
   }
   const voices = new Set<string>();
   let ready = 0, stale = 0, unknown = 0;

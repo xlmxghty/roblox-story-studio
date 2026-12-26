@@ -2,11 +2,32 @@ import { motionScale, STEP_MS, type PushIn } from "./motion";
 import type { ReactionMarks } from "./reactions";
 import { computeCoverCrop, type CharacterSlotLayout, type SubtitleBoxLayout, type VideoFrameLayout } from "./layout";
 
+export interface AlphaBounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  width: number;
+  height: number;
+  centerX: number;
+}
+
+export interface PoseAnchor {
+  /** Normalized horizontal body center (0..1 of image width) so poses with asymmetric arms stay centered. */
+  normCenterX: number;
+  /** Normalized feet baseline Y (0..1 of image height) so feet rest on the exact same floor line across poses. */
+  normFootY: number;
+  /** Normalized vertical visible span (visibleHeight / imageHeight) so figure height never jumps across crops. */
+  normHeightSpan: number;
+}
+
 export interface LoadedImageAsset {
   element: HTMLImageElement;
   width: number;
   height: number;
   hasAlpha: boolean;
+  /** Optional pose alignment anchor computed ONLY for multi-pose character packs (never set on legacy single images). */
+  poseAnchor?: PoseAnchor;
 }
 
 export interface RenderFrameAssets {
@@ -20,6 +41,103 @@ export interface RenderFrameAssets {
 
 const FONT_STACK = '-apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
 
+/**
+ * Measures the visible non-transparent pixel bounding box (`alpha >= 16`) of a decoded transparent PNG
+ * on an offscreen canvas (max 256px) so multi-pose packs with varying transparent margins align to a
+ * stable floor baseline and body scale without jitter.
+ */
+export function measureImageAlphaBounds(
+  img: HTMLImageElement,
+  naturalWidth: number,
+  naturalHeight: number,
+): AlphaBounds | null {
+  if (naturalWidth <= 0 || naturalHeight <= 0 || typeof document === "undefined") return null;
+  try {
+    const maxDim = 256;
+    const scale = Math.min(1, maxDim / Math.max(naturalWidth, naturalHeight));
+    const sw = Math.max(1, Math.round(naturalWidth * scale));
+    const sh = Math.max(1, Math.round(naturalHeight * scale));
+    const c = document.createElement("canvas");
+    c.width = sw;
+    c.height = sh;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.clearRect(0, 0, sw, sh);
+    ctx.drawImage(img, 0, 0, sw, sh);
+    const data = ctx.getImageData(0, 0, sw, sh).data;
+
+    let minX = sw;
+    let minY = sh;
+    let maxX = -1;
+    let maxY = -1;
+    // Also measure lower-torso/legs horizontal center (bottom 45% of visible pixels) so raised/pointing arms
+    // on one side do not shift the character's standing center horizontally!
+    const colCounts = new Uint32Array(sw);
+
+    for (let y = 0; y < sh; y++) {
+      const rowOff = y * sw * 4;
+      for (let x = 0; x < sw; x++) {
+        const a = data[rowOff + x * 4 + 3] ?? 0;
+        if (a >= 16) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX < minX || maxY < minY) return null;
+
+    const visH = maxY - minY + 1;
+    const torsoStartY = minY + Math.floor(visH * 0.45);
+    let weightedXSum = 0;
+    let weightTotal = 0;
+    for (let y = torsoStartY; y <= maxY; y++) {
+      const rowOff = y * sw * 4;
+      for (let x = minX; x <= maxX; x++) {
+        const a = data[rowOff + x * 4 + 3] ?? 0;
+        if (a >= 32) {
+          colCounts[x]! += 1;
+          weightedXSum += (x + 0.5) * a;
+          weightTotal += a;
+        }
+      }
+    }
+
+    const sampleCenterX =
+      weightTotal > 0 ? weightedXSum / weightTotal : (minX + maxX + 1) / 2;
+
+    const invX = naturalWidth / sw;
+    const invY = naturalHeight / sh;
+    const nMinX = minX * invX;
+    const nMinY = minY * invY;
+    const nMaxX = (maxX + 1) * invX;
+    const nMaxY = (maxY + 1) * invY;
+    return {
+      minX: nMinX,
+      minY: nMinY,
+      maxX: nMaxX,
+      maxY: nMaxY,
+      width: Math.max(1, nMaxX - nMinX),
+      height: Math.max(1, nMaxY - nMinY),
+      centerX: sampleCenterX * invX,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function buildPoseAnchor(
+  bounds: AlphaBounds | null,
+  width: number,
+  height: number,
+): PoseAnchor | undefined {
+  if (!bounds || width <= 0 || height <= 0) return undefined;
+  const normHeightSpan = Math.max(0.25, Math.min(1, bounds.height / height));
+  const normFootY = Math.max(0.4, Math.min(1, bounds.maxY / height));
+  const normCenterX = Math.max(0.15, Math.min(0.85, bounds.centerX / width));
+  return { normCenterX, normFootY, normHeightSpan };
+}
 /**
  * Inspects an already-loaded image via a small offscreen canvas to determine whether it contains
  * genuine transparent pixels (`alpha < 245`). Never fakes background removal.
@@ -141,13 +259,33 @@ function drawCharacterSlot(
       ctx.shadowBlur = isSpeaking ? 30 : 18;
       ctx.shadowOffsetY = 10;
 
-      // Preserve exact aspect ratio inside slot box anchored at bottom center.
-      const scale = Math.min(box.width / asset.width, box.height / asset.height);
-      const drawW = asset.width * scale;
-      const drawH = asset.height * scale;
-      const drawX = box.x + (box.width - drawW) / 2;
-      const drawY = box.y + (box.height - drawH);
-      ctx.drawImage(asset.element, drawX, drawY, drawW, drawH);
+      if (asset.poseAnchor) {
+        // Multi-pose pack alignment: scale consistently by visible character height (so tight-cropped and
+        // padded-canvas PNGs render at identical figure height) and pin feet + body center inside the slot.
+        const anchor = asset.poseAnchor;
+        const targetVisibleH = box.height * 0.94;
+        let scale = targetVisibleH / (asset.height * anchor.normHeightSpan);
+        // Clamp only if the full non-transparent extent would exceed 1.32× slot width to prevent extreme clipping
+        const maxAllowedScale = (box.width * 1.28) / asset.width;
+        if (scale * asset.width > box.width * 1.28 && anchor.normHeightSpan > 0.85) {
+          scale = Math.min(scale, maxAllowedScale);
+        }
+        const drawW = asset.width * scale;
+        const drawH = asset.height * scale;
+        const slotCenterX = box.x + box.width / 2;
+        const slotBottomY = box.y + box.height;
+        const drawX = slotCenterX - drawW * anchor.normCenterX;
+        const drawY = slotBottomY - drawH * anchor.normFootY;
+        ctx.drawImage(asset.element, drawX, drawY, drawW, drawH);
+      } else {
+        // Legacy / single-image character path: exact pixel-identical placement as before.
+        const scale = Math.min(box.width / asset.width, box.height / asset.height);
+        const drawW = asset.width * scale;
+        const drawH = asset.height * scale;
+        const drawX = box.x + (box.width - drawW) / 2;
+        const drawY = box.y + (box.height - drawH);
+        ctx.drawImage(asset.element, drawX, drawY, drawW, drawH);
+      }
 
       if ("filter" in ctx) ctx.filter = prevFilter;
     } else {

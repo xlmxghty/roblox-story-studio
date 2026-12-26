@@ -6,6 +6,7 @@ export type ImageMime = "image/png" | "image/jpeg" | "image/webp";
 export type ProjectStatus = "draft" | "analyzed";
 
 import type { AnalysisSummary } from "./analysis/types";
+import type { CharacterPosePack } from "./poses";
 
 export const SCHEMA_VERSION = 1;
 
@@ -28,6 +29,8 @@ export interface Character {
   previousImages: CharacterImage[];
   /** Optional manually imported transparent PNG. */
   cutout?: CharacterImage | null;
+  /** Optional imported transparent PNG pose pack for automatic emotion switching. */
+  posePack?: CharacterPosePack | null;
 }
 
 export interface ScriptMeta {
@@ -91,6 +94,11 @@ export interface ProjectSummary {
 export interface PickedFile {
   name: string;
   bytes: Uint8Array;
+}
+
+export interface PickedPoseFolder {
+  folderName: string;
+  files: PickedFile[];
 }
 
 export class AppError extends Error {

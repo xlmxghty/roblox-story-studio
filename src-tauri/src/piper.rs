@@ -104,7 +104,7 @@ const APPROVED_MODELS: &[ModelSpec] = &[
     },
 ];
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct PiperCmdError {
     code: &'static str,
     message: String,
