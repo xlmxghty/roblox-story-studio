@@ -36,12 +36,13 @@ pub struct SiwcError {
     status: Option<u16>,
     request_id: Option<String>,
     param: Option<String>,
+    shape: Option<&'static str>,
     mime: Option<&'static str>,
     step: Option<&'static str>,
 }
 type Result<T> = std::result::Result<T, SiwcError>;
 fn err(code: &str, message: &str) -> SiwcError {
-    SiwcError { code: code.into(), message: message.into(), status: None, request_id: None, param: None, mime: None, step: None }
+    SiwcError { code: code.into(), message: message.into(), status: None, request_id: None, param: None, shape: None, mime: None, step: None }
 }
 fn clock() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
 fn random_bytes<const N: usize>() -> Result<[u8; N]> {
@@ -97,7 +98,7 @@ fn api_error(status: Option<u16>, request_id: Option<String>, v: &Value) -> Siwc
             _ => ("api_error", "OpenAI did not complete the request."),
         }
     };
-    SiwcError { mime: None, step: None, code: known.0.into(), message: known.1.into(), status, request_id,
+    SiwcError { shape: None, mime: None, step: None, code: known.0.into(), message: known.1.into(), status, request_id,
         param: diagnostic(v.pointer("/error/param").and_then(Value::as_str)) }
 }
 async fn limited_body(mut r: reqwest::Response) -> Result<Value> {
@@ -535,13 +536,25 @@ pub async fn siwc_models(app: AppHandle, state: State<'_, SiwcState>, account_id
     catalog(&client, &authorized(&r, i)?.access_token).await
 }
 #[derive(Default)]
-struct Sse { after_cr: bool, started: bool, seen_event: bool, pending: Vec<u8>, data: Vec<String>, text: String, completed: bool, bytes: usize }
+struct Sse { strict: bool, event_name: Option<String>, after_cr: bool, started: bool, seen_event: bool, pending: Vec<u8>, data: Vec<String>, text: String, completed: bool, bytes: usize }
 impl Sse {
     fn event(&mut self, rid: &Option<String>) -> Result<()> {
+        let name = self.event_name.take();
         if self.data.is_empty() { return Ok(()); }
         let data = std::mem::take(&mut self.data).join("\n");
-        if data == "[DONE]" { return Ok(()); }
+        if !self.strict && data == "[DONE]" { return Ok(()); }
         let v: Value = serde_json::from_str(&data).map_err(|_| err("malformed_sse", "Invalid ChatGPT stream event"))?;
+        if self.strict {
+            let kind = v["type"].as_str().unwrap_or("");
+            if !(kind.starts_with("response.") || kind == "error")
+                || name.as_deref().is_some_and(|n| n != kind && n != "message") {
+                return Err(err("malformed_sse", "Invalid response event"));
+            }
+            if kind == "response.completed" && (v["response"]["status"] != "completed"
+                || !v["response"]["error"].is_null() || !v["response"]["incomplete_details"].is_null()) {
+                return Err(err("incomplete", "Invalid completion status"));
+            }
+        }
         self.seen_event = true;
         match v["type"].as_str() {
             None => return Err(err("malformed_sse", "Missing event type")),
@@ -569,6 +582,10 @@ impl Sse {
                 if self.completed { break; }
             } else if let Some(data) = line.strip_prefix("data:") {
                 self.data.push(data.strip_prefix(' ').unwrap_or(data).to_owned());
+            } else if let Some(name) = line.strip_prefix("event:") {
+                self.event_name = Some(name.trim().to_owned());
+            } else if self.strict && !line.starts_with(':') && !line.starts_with("id:") && !line.starts_with("retry:") {
+                return Err(err("malformed_sse", "Invalid SSE field"));
             }
             self.pending.clear();
         }
@@ -628,15 +645,51 @@ async fn read_stream(mut response: reqwest::Response) -> Result<String> {
     let stream_error = |e: SiwcError| SiwcError {
         mime: Some(mime), step: Some("stream"), status: Some(status), request_id: rid.clone(), ..e
     };
-    if mime != "text/event-stream" {
+    // Only the exact TLS endpoint may omit MIME. Redirects are disabled in http().
+    let strict = mime == "missing" && response.url().as_str() == RESPONSES;
+    if !strict && mime != "text/event-stream" {
         return Err(stream_error(err("unexpected_content_type", "Expected an event stream")));
     }
-    let mut parser = Sse::default();
+    let mut parser = Sse { strict, ..Default::default() };
+    let mut prefix = Vec::new();
+    let mut shape = None;
     while let Some(chunk) = response.chunk().await.map_err(neterr).map_err(stream_error)? {
-        parser.feed(&chunk, &rid).map_err(stream_error)?;
+        if strict && shape != Some("sse") {
+            if prefix.len() + chunk.len() > MAX_STREAM { return Err(stream_error(err("limit","Response too large"))); }
+            prefix.extend_from_slice(&chunk);
+            let bytes = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&prefix);
+            let start = bytes.trim_ascii_start();
+            if start.is_empty() || b"\xef\xbb\xbf".starts_with(bytes) { continue; }
+            if matches!(start[0], b'{' | b'[') {
+                shape = Some("json");
+                if prefix.len() > MAX_BODY { return Err(stream_error(SiwcError { shape, ..err("limit","Response too large") })); }
+                continue;
+            }
+            if start[0] == b'<' { return Err(stream_error(SiwcError { shape: Some("html"), ..err("malformed_sse","Expected SSE") })); }
+            let fields: &[&[u8]] = &[b":", b"event:", b"data:", b"id:", b"retry:"];
+            if !fields.iter().any(|f| start.starts_with(f)) {
+                if fields.iter().any(|f| f.starts_with(start)) { continue; }
+                return Err(stream_error(SiwcError { shape: Some("other"), ..err("malformed_sse","Expected SSE") }));
+            }
+            shape = Some("sse");
+            parser.feed(&prefix, &rid).map_err(|e| stream_error(SiwcError { shape, ..e }))?;
+            prefix = Vec::new();
+        } else {
+            parser.feed(&chunk, &rid).map_err(|e| stream_error(SiwcError { shape, ..e }))?;
+        }
         if parser.completed { break; }
     }
-    parser.finish().map_err(stream_error)
+    if strict && shape != Some("sse") {
+        let bytes = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&prefix);
+        let mut failure = err("malformed_sse", "Expected SSE");
+        if shape == Some("json") {
+            if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
+                if value.get("error").is_some() { failure.code = api_error(None,None,&value).code; }
+            }
+        } else { shape = Some(if bytes.trim_ascii().is_empty() { "empty" } else { "other" }); }
+        return Err(stream_error(SiwcError { shape, ..failure }));
+    }
+    parser.finish().map_err(|e| stream_error(SiwcError { shape, ..e }))
 }
 
 #[cfg(test)]
@@ -731,7 +784,8 @@ mod tests {
     }
 
     fn mock_http(mime: Option<&str>, body: &[u8]) -> Result<String> {
-        let mut builder = tauri::http::Response::builder().status(200);
+        use reqwest::ResponseBuilderExt;
+        let mut builder = tauri::http::Response::builder().status(200).url(RESPONSES.parse().unwrap());
         if let Some(m) = mime { builder = builder.header("Content-Type", m); }
         tauri::async_runtime::block_on(read_stream(builder.body(body.to_vec()).unwrap().into()))
     }
@@ -739,7 +793,7 @@ mod tests {
     fn http_mime_and_safe_diagnostics() {
         let body = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\r\rdata: {\"type\":\"response.completed\"}\r\r";
         assert_eq!(mock_http(Some("Text/Event-Stream ; charset=utf-8"), body).unwrap(), "OK");
-        for (header, expected) in [(None,"missing"), (Some("text/html; private"),"text/html"),
+        for (header, expected) in [(Some("text/html; private"),"text/html"),
             (Some("application/json"),"application/json"), (Some("text/event-stream-private"),"other")] {
             let e = mock_http(header, b"private").unwrap_err();
             assert_eq!(e.code,"unexpected_content_type");
@@ -757,5 +811,35 @@ mod tests {
         }
         let mut s = Sse { bytes: MAX_STREAM, ..Default::default() };
         assert_eq!(s.feed(b"x",&None).unwrap_err().code,"limit");
+    }
+
+    #[test]
+    fn missing_mime_requires_official_endpoint_and_complete_events() {
+        let body = "\u{feff}: ping\r\nevent: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\r\n\r\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\r\n\r\n";
+        for mime in [None, Some("text/event-stream")] {
+            assert_eq!(mock_http(mime,body.as_bytes()).unwrap(),"OK");
+        }
+        let mut parser = Sse { strict:true, ..Default::default() };
+        for part in body.as_bytes().chunks(1) { parser.feed(part,&None).unwrap(); }
+        assert_eq!(parser.finish().unwrap(),"OK");
+        let foreign = tauri::http::Response::builder().body(body.as_bytes().to_vec()).unwrap();
+        assert_eq!(tauri::async_runtime::block_on(read_stream(foreign.into())).unwrap_err().code,"unexpected_content_type");
+        assert!(mock_http(Some("application/json"),body.as_bytes()).is_err());
+        for bad in [body.replace("\"completed\"","\"failed\""),body.replace("OK"," "),body.replace("response.completed","response.incomplete"),format!(": hi\n<html>\n{body}")] {
+            assert_eq!(mock_http(None,bad.as_bytes()).unwrap_err().shape,Some("sse"));
+        }
+    }
+    #[test]
+    fn missing_mime_diagnostics_are_redacted() {
+        for (body,shape) in [("","empty"),("  <html>private","html"),("{}", "json"),("private","other"),("data: private\n\n","sse")] {
+            let e = mock_http(None,body.as_bytes()).unwrap_err();
+            assert_eq!((e.mime,e.shape),(Some("missing"),Some(shape)));
+            assert!(!serde_json::to_string(&e).unwrap().contains("private"));
+        }
+        for (raw,expected) in [("unsupported_parameter","unsupported_parameter"),("private","api_error")] {
+            let e = mock_http(None,json!({"error":{"code":raw,"message":"private"}}).to_string().as_bytes()).unwrap_err();
+            assert_eq!(e.code,expected);
+            assert!(!serde_json::to_string(&e).unwrap().contains("private"));
+        }
     }
 }

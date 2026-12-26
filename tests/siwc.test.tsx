@@ -76,3 +76,8 @@ it("shows only classified response types for a 200 stream error", () => {
   expect(siwcError({...failure, mime:"text/html"})).toContain("unexpected_content_type · stream · HTTP 200 · MIME text/html");
   expect(siwcError({...failure, mime:"text/html; private"})).not.toContain("private");
 });
+
+it("restricts missing MIME diagnostics to safe body categories", () => {
+  expect(siwcError({mime:"missing", shape:"json"})).toContain("MIME missing · body json");
+  expect(siwcError({mime:"missing", shape:"private"})).not.toContain("private");
+});
