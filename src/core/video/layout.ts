@@ -255,9 +255,10 @@ export function computeFrameLayout(input: {
   const speakerName = activeSlot?.name ?? input.activeSpeakerName ?? null;
   const accentColor = activeSlot?.accentColor ?? SPEAKER_ACCENT_PALETTE[0]!;
 
-  const isAbove = input.subtitlePosition === "above_speaker" && activeSlot !== null;
+  const overflow = close && [...trimmedText].length > (vertical ? 62 : 72);
+  const isAbove = !overflow && input.subtitlePosition === "above_speaker" && activeSlot !== null;
 
-  const fontSize =
+  const fontSize = overflow ? 34 :
     input.format === "16:9"
       ? isAbove
         ? 38
@@ -275,7 +276,16 @@ export function computeFrameLayout(input: {
         ? 23
         : 27;
 
-  const wrappedLines = close ? wrapSubtitleText(trimmedText, Math.max(maxChars, Math.ceil([...trimmedText].length / 2)), 2)
+  // Avoid Canvas maxWidth crushing an entire paragraph onto its last line.
+  const limit = vertical ? 32 : 62;
+  const expanded = overflow ? wrapSubtitleText(trimmedText, limit, Infinity).flatMap(wordLine => {
+    const chars = [...wordLine];
+    return Array.from({ length: Math.ceil(chars.length / limit) }, (_, i) =>
+      chars.slice(i * limit, (i + 1) * limit).join(""));
+  }) : [];
+  const available = Math.floor((height - safe.top - safe.bottom - 74) / lineHeight);
+  const wrappedLines = overflow ? (expanded.length <= available ? expanded :
+    wrapSubtitleText(trimmedText, Math.ceil([...trimmedText].length / available), available)) : close ? wrapSubtitleText(trimmedText, Math.max(maxChars, Math.ceil([...trimmedText].length / 2)), 2)
     : wrapSubtitleText(trimmedText, maxChars, 3);
   const longestChars = wrappedLines.reduce((m, l) => Math.max(m, [...l].length), 0);
 
@@ -326,7 +336,7 @@ export function computeFrameLayout(input: {
     safeMargins: safe,
     characters: characterSlots,
     subtitle: {
-      position: input.subtitlePosition,
+      position: overflow ? "bottom_center" : input.subtitlePosition,
       speakerName,
       accentColor,
       lines: wrappedLines,

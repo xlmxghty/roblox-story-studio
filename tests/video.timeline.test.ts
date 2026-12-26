@@ -364,3 +364,17 @@ it("frames reactions and portrait shots with fixed feet through pauses and two s
     expect(sub.box.x + sub.box.width).toBeLessThanOrEqual(shot.width - shot.safeMargins.right);
   }
 });
+
+it("keeps long close-framing captions readable inside both safe areas", () => {
+  for (const format of ["9:16","16:9"] as const) {
+    const subtitleText = "Maya watched the lights flicker twice before she noticed the missing door. ".repeat(3).trim();
+    const layout = computeFrameLayout({ format, closeFraming:true, characters:[], activeSpeakerId:null,
+      subtitleText, subtitlePosition:"above_speaker" });
+    const sub = layout.subtitle!;
+    expect(sub.lines.join(" ")).toBe(subtitleText);
+    expect(sub.fontSize).toBeGreaterThanOrEqual(34);
+    expect(Math.max(...sub.lines.map(line => line.length))).toBeLessThanOrEqual(format === "9:16" ? 32 : 62);
+    expect(sub.box.y).toBeGreaterThanOrEqual(layout.safeMargins.top);
+    expect(sub.box.y + sub.box.height).toBeLessThanOrEqual(layout.height - layout.safeMargins.bottom);
+  }
+});

@@ -58,3 +58,14 @@ it("checks only the current format, distinguishes invalid drafts and flags chang
   expect(await checkProject(repo, p.fs, dir, changed)).toMatchObject({ metadata: -1, movie: true, outdated: true, exportInfo: { state: "unknown" } });
   expect(await p.fs.readBytes(path)).toHaveLength(7);
 });
+
+it("omits disabled close framing from both legacy export fingerprints", async () => {
+  const {movieInputs, shortInputs} = await import("../src/core/video/movieStamp");
+  const {data,repo,dir} = await setup();
+  const analysis = await repo.loadAnalysis(dir);
+  const original = await movieInputs(data,analysis,null,null);
+  const off = await movieInputs({...data,closeFraming:false},analysis,null,null);
+  expect(original).toBe(off);
+  const timeline = {scenes:[]} as unknown as import("../src/core/video/types").VideoTimeline;
+  expect(await shortInputs(original,timeline,"bottom_center","standard")).toBe(await shortInputs(off,timeline,"bottom_center","standard"));
+});
