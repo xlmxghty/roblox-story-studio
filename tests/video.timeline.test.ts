@@ -353,7 +353,7 @@ it("frames reactions and portrait shots with fixed feet through pauses and two s
     expect(computeFrameLayout({ ...input, closeFraming: false })).toEqual(legacy);
     const shot = computeFrameLayout({ ...input, closeFraming: true });
     const pause = computeFrameLayout({ ...input, closeFraming: true, activeSpeakerId: null, subtitleText: "" });
-    expect(shot.characters).toHaveLength(1);
+    expect(shot.characters).toHaveLength(2);
     expect(shot.characters[0]!.box).toEqual(pause.characters[0]!.box);
     expect(shot.characters[0]!.box.height).toBeGreaterThan(legacy.characters[0]!.box.height);
     const sub = shot.subtitle!;
@@ -376,5 +376,33 @@ it("keeps long close-framing captions readable inside both safe areas", () => {
     expect(Math.max(...sub.lines.map(line => line.length))).toBeLessThanOrEqual(format === "9:16" ? 32 : 62);
     expect(sub.box.y).toBeGreaterThanOrEqual(layout.safeMargins.top);
     expect(sub.box.y + sub.box.height).toBeLessThanOrEqual(layout.height - layout.safeMargins.bottom);
+  }
+});
+
+it("keeps all scene marks through speech, reaction and pause, including large casts", () => {
+  for (const format of ["16:9", "9:16"] as const) for (const closeFraming of [false,true]) {
+    for (const count of [2, 5, 8, 13]) {
+      const characters = Array.from({length:count}, (_, i) => ({
+        id:String(i), name:String(i), hasImage:true, hasAlpha:true, imageAspect:i%2 ? 1.1 : 0.65
+      }));
+      const layout = (id:string|null) => computeFrameLayout({format, closeFraming, characters,
+        subtitleText:"", subtitlePosition:"above_speaker", activeSpeakerId:id,
+        focus:{speakerId:id ?? "0",emotion:"surprised"}}).characters;
+      const first = layout("0");
+      const last = layout(String(count-1));
+      const pause = layout(null);
+      expect(pause.map(c=>c.box)).toEqual(first.map(c=>c.box));
+      expect(first[0]!.box.height).toBeGreaterThan(last[0]!.box.height);
+      const marks = (slots:typeof first) => slots.map(c=>[c.characterId,c.centerX,c.box.y+c.box.height]);
+      expect(marks(last)).toEqual(marks(first));
+      expect(last.map(c=>c.characterId)).toEqual(characters.map(c=>c.id));
+      for (const [i,{box:b}] of last.entries()) {
+        expect(b.x).toBeGreaterThanOrEqual(getSafeMargins(format).left);
+        expect(b.x+b.width).toBeLessThanOrEqual((format==="16:9"?1920:1080)-getSafeMargins(format).right);
+        expect(b.y).toBeGreaterThanOrEqual(getSafeMargins(format).top);
+        for (const {box:a} of last.slice(0,i))
+          expect(a.x+a.width<=b.x || b.x+b.width<=a.x || a.y+a.height<=b.y || b.y+b.height<=a.y).toBe(true);
+      }
+    }
   }
 });

@@ -575,7 +575,7 @@ export function buildTrailerVideoTimeline(opts: BuildTrailerTimelineOptions): Vi
     const sceneCharIds: string[] = [];
     const seenSceneChars = new Set<string>();
 
-    // Always include active clip speakers first, plus up to 1 co-present scene listener for rich visual staging
+    // Ambiguous clips can safely identify only their explicit speakers.
     for (const line of lines) {
       const sp = line.speakerId ? charById.get(line.speakerId) : undefined;
       if (sp && sp.kind !== "narrator" && !seenSceneChars.has(sp.id)) {
@@ -587,13 +587,7 @@ export function buildTrailerVideoTimeline(opts: BuildTrailerTimelineOptions): Vi
     const first = origins.get(lines[0]!.id)?.scene;
     const sourceScene = first && lines.length === clip.lineIds.length &&
       lines.every(l => origins.get(l.id)?.scene === first) ? first : undefined;
-    for (const coCharId of sourceScene?.characterIds ?? []) {
-      if (sceneCharIds.length >= 2) break;
-      if (!seenSceneChars.has(coCharId)) {
-        seenSceneChars.add(coCharId);
-        sceneCharIds.push(coCharId);
-      }
-    }
+    if (sourceScene) sceneCharIds.splice(0, sceneCharIds.length, ...sourceScene.characterIds);
 
     for (const charId of sceneCharIds) {
       const sp = charById.get(charId);
@@ -652,6 +646,8 @@ export function buildTrailerVideoTimeline(opts: BuildTrailerTimelineOptions): Vi
 
       const original = origins.get(line.id);
       const item: TimelineLineItem = {
+        sourcePreviousSpeaker: original && sourceScene
+          ? sourceScene.lines[sourceScene.lines.indexOf(original.line) - 1]?.speakerId ?? null : undefined,
         sourceOpening: original && sourceScene ? {
           offsetMs: original.line.startMs - sourceScene.startMs,
           // Timeline display rounds tiny WAVs up to 100 ms. Never outlive the actual PCM.

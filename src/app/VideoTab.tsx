@@ -1,6 +1,6 @@
 import { movieInputs, recordMovie } from "../core/video/movieStamp";
 import { defaultMoviePath } from "../core/projectCheck";
-import { openingMotion, pushInsByLine } from "../core/video/motion";
+import { beatMotion, pushInsByLine } from "../core/video/motion";
 import { reactionsByLine } from "../core/video/reactions";
 import { loadCharacterImage, loadCharacterPosePackAssets, loadHtmlImageFromBytes } from "./characterImage";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -409,8 +409,7 @@ export function VideoTab(props: {
     if (!canvas) return;
     const bgAsset = currentScene ? (bgAssets[currentScene.locationId] ?? null) : null;
     return previewFrame(canvas, frameLayout, {
-      pushIn: currentLine && currentLine.lineId === currentScene?.lines[0]?.lineId
-        ? openingMotion(motions.get(currentLine.lineId), currentLine) : undefined,
+      pushIn: beatMotion(currentScene, currentLine, currentLine ? motions.get(currentLine.lineId) : undefined),
       background: bgAsset,
       characters: frameCharAssets,
       reactions: currentLine ? reactions.get(currentLine.lineId) : undefined,

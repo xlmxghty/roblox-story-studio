@@ -1,4 +1,4 @@
-import { motionScale, STEP_MS, type PushIn } from "./motion";
+import { beatScale, STEP_MS, type beatMotion } from "./motion";
 import type { ReactionMarks } from "./reactions";
 import { computeCoverCrop, type CharacterSlotLayout, type SubtitleBoxLayout, type VideoFrameLayout } from "./layout";
 
@@ -42,7 +42,7 @@ export interface LoadedImageAsset {
 export interface RenderFrameAssets {
   background: LoadedImageAsset | null;
   characters: Record<string, LoadedImageAsset | undefined>;
-  pushIn?: PushIn;
+  pushIn?: ReturnType<typeof beatMotion>;
   step?: number;
   reactions?: ReactionMarks;
   missingBackgroundLabel?: string;
@@ -210,7 +210,7 @@ export function calibratePosePackAnchors<K extends string>(
     const h = primaryMeasured[0]!.asset.height;
 
     const maxVisibleH = Math.max(...primaryMeasured.map((e) => e.bounds.height));
-    const maxVisibleW = Math.max(...primaryMeasured.map((e) => e.bounds.width));
+
 
     const neutralEntry =
       (opts?.neutralKey ? primaryMeasured.find((e) => e.key === opts.neutralKey) : undefined) ??
@@ -221,7 +221,7 @@ export function calibratePosePackAnchors<K extends string>(
     // never clip above the slot while neutral and every other pose share the exact same pixel scale!
     const rawRefH = Math.max(maxVisibleH / h, neutralEntry.bounds.height / h);
     sharedRefHeightSpan = Math.max(0.25, Math.min(1, rawRefH));
-    sharedRefWidthSpan = Math.max(0.15, Math.min(1, maxVisibleW / w));
+
     neutralPhysicalRatio = (neutralEntry.bounds.height / h) / sharedRefHeightSpan;
 
     // Anchor floor line and horizontal center to `neutral` (or median of pack if neutral is absent) so the
@@ -239,6 +239,10 @@ export function calibratePosePackAnchors<K extends string>(
       sharedNormFootY = Math.max(0.4, Math.min(1, sortedFoot[mid]!));
       sharedNormCenterX = Math.max(0.15, Math.min(0.85, sortedCx[mid]!));
     }
+    // Reserve equal space on both sides of the shared torso mark, including extended arms.
+    const center = sharedNormCenterX * w;
+    sharedRefWidthSpan = Math.max(0.15, ...primaryMeasured.map(({ bounds }) =>
+      2 * Math.max(center - bounds.minX, bounds.maxX - center) / w));
   }
 
   for (const entry of entries) {
@@ -278,7 +282,7 @@ export function calibratePosePackAnchors<K extends string>(
           normCenterX: Math.max(0.15, Math.min(0.85, bounds.centerX / asset.width)),
           normFootY: Math.max(0.4, Math.min(1, bounds.maxY / asset.height)),
           referenceHeightSpan: adjustedRefSpan,
-          referenceWidthSpan: Math.max(0.15, Math.min(1, bounds.width / asset.width)),
+          referenceWidthSpan: Math.max(0.15, 2 * Math.max(bounds.centerX - bounds.minX, bounds.maxX - bounds.centerX) / asset.width),
         },
       };
     }
@@ -392,6 +396,7 @@ function drawCharacterSlot(
   ctx: CanvasRenderingContext2D,
   slot: CharacterSlotLayout,
   asset: LoadedImageAsset | undefined,
+  solo: boolean,
 ): void {
   const { box, isSpeaking, brightness, accentColor, name } = slot;
   ctx.save();
@@ -416,8 +421,9 @@ function drawCharacterSlot(
         const targetRefH = box.height * 0.94;
         let scale = targetRefH / (asset.height * anchor.referenceHeightSpan);
         const refWidthPx = asset.width * (anchor.referenceWidthSpan ?? 1);
-        if (scale * refWidthPx > box.width * 1.28) {
-          scale = (box.width * 1.28) / refWidthPx;
+        const available = box.width * (solo ? 1.28 : 1);
+        if (scale * refWidthPx > available) {
+          scale = available / refWidthPx;
         }
         const drawW = asset.width * scale;
         const drawH = asset.height * scale;
@@ -593,14 +599,14 @@ export function renderVideoFrame(
   const ordered = [...layout.characters].sort((a, b) => Number(a.isSpeaking) - Number(b.isSpeaking));
   for (const slot of ordered) {
     const motion = assets.pushIn;
-    const scale = motion?.ids.has(slot.characterId) ? motionScale(motion, assets.step ?? motion.steps) : 1;
+    const scale = beatScale(motion, slot.characterId, assets.step);
     if (scale !== 1) {
       const { x, y, width, height } = slot.box;
       ctx.save();
       ctx.translate((x + width / 2) * (1 - scale), (y + height) * (1 - scale));
       ctx.scale(scale, scale);
     }
-    drawCharacterSlot(ctx, slot, assets.characters[slot.characterId]);
+    drawCharacterSlot(ctx, slot, assets.characters[slot.characterId], ordered.length === 1);
     if (scale !== 1) ctx.restore();
   }
 

@@ -1,5 +1,5 @@
 import { inspectShort, movieInputs, recordShort, shortInputs } from "../core/video/movieStamp";
-import { openingMotion, pushInsByLine } from "../core/video/motion";
+import { beatMotion, pushInsByLine } from "../core/video/motion";
 import { reactionsByLine } from "../core/video/reactions";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Analysis } from "../core/analysis/types";
@@ -415,8 +415,7 @@ export function ShortsPanel(props: {
     if (!canvas) return;
     const bgAsset = currentScene ? (bgAssets[currentScene.locationId] ?? null) : null;
     return previewFrame(canvas, frameLayout, {
-      pushIn: currentLine && currentLine.lineId === currentScene?.lines[0]?.lineId
-        ? openingMotion(motions.get(currentLine.lineId), currentLine) : undefined,
+      pushIn: beatMotion(currentScene, currentLine, currentLine ? motions.get(currentLine.lineId) : undefined),
       background: bgAsset,
       characters: frameCharAssets,
       reactions: currentLine ? reactions.get(currentLine.lineId) : undefined,

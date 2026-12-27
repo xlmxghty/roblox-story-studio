@@ -27,6 +27,7 @@ export type VideoAudioSource = "wav" | "stale_wav" | "missing";
 
 export interface TimelineLineItem {
   /** Shorts only. Null when a clip has no unambiguous source scene. */
+  sourcePreviousSpeaker?: string | null;
   sourceOpening?: { offsetMs: number; durationMs: number } | null;
   /** 0-based index across all included lines in the video. */
   lineIndex: number;

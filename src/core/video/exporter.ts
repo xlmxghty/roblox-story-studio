@@ -1,4 +1,4 @@
-import { openingMotion, pushInsByLine, STEP_MS } from "./motion";
+import { beatMotion, pushInsByLine, STEP_MS } from "./motion";
 import { reactionsByLine } from "./reactions";
 import type { Analysis } from "../analysis/types";
 import { join, type FileSystem } from "../fs";
@@ -257,7 +257,7 @@ export async function exportProjectVideo(opts: ExportProjectVideoOptions): Promi
     renderVideoFrame(reusableCanvas, layout, {
       background: bgAssets[scene.locationId] ?? null,
       characters: mappedAssets,
-      pushIn: step === undefined ? undefined : openingMotion(motions.get(line.lineId), line),
+      pushIn: step === undefined ? undefined : beatMotion(scene, line, motions.get(line.lineId)),
       step,
       reactions: reactions.get(line.lineId),
       missingBackgroundLabel,
@@ -282,8 +282,8 @@ export async function exportProjectVideo(opts: ExportProjectVideoOptions): Promi
       checkCancelled();
       const seg = segments[i]!;
       const line = timeline.lines[seg.lineIndex]!;
-      const motion = seg.isSpeech && timeline.scenes[line.sceneIndex]?.lines[0]?.lineId === line.lineId
-        ? openingMotion(motions.get(line.lineId), line) : undefined;
+      const motion = seg.isSpeech
+        ? beatMotion(timeline.scenes[line.sceneIndex]!, line, motions.get(line.lineId)) : undefined;
       if (motion) {
         seg.motionSteps = motion.steps;
         seg.motionStepMs = STEP_MS;

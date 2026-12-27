@@ -18,7 +18,7 @@ import {
 import { computePlanLineOverlap, generateShortsFactoryConcepts } from "../src/core/shorts/factory";
 import { evaluateSpoilerRisk, resolveDisplayedSpoiler } from "../src/core/shorts/spoilers";
 import { buildExportSegments, exportProjectVideo } from "../src/core/video/exporter";
-import { motionScale, openingMotion, pushInsByLine } from "../src/core/video/motion";
+import { beatMotion, beatScale, motionScale, openingMotion, pushInsByLine } from "../src/core/video/motion";
 import { generateSrt } from "../src/core/video/srt";
 import { buildVideoTimeline } from "../src/core/video/timeline";
 import { nodeFs, tempRoot } from "./helpers/nodeFs";
@@ -346,6 +346,21 @@ describe("Shorts source scene regression", () => {
     expect(duplicate.lines[0]?.sourceOpening).toBeNull();
   });
 
+  it("keeps source order and eases both speakers in a partial clip", async () => {
+    const { build, lines } = await fixture();
+    const [a,b,c,d] = lines;
+    const source = [a!,b!,{...c!,locationId:a!.locationId,speakerId:d!.speakerId}];
+    const timeline = build([[1]], source);
+    const scene = timeline.scenes[0]!;
+    expect(scene.characterIds).toEqual(source.map(l => l.speakerId));
+    const motion = beatMotion(scene,scene.lines[0]!);
+    expect(motion?.steps).toBe(4);
+    expect(beatScale(motion,b!.speakerId!,0)).toBeLessThan(beatScale(motion,b!.speakerId!,2));
+    expect(beatScale(motion,a!.speakerId!,0)).toBeGreaterThan(beatScale(motion,a!.speakerId!,2));
+    expect(beatScale(motion,d!.speakerId!,0)).toBe(1);
+    expect(beatScale(motion,b!.speakerId!,4)).toBe(1);
+  });
+
   it("does not restart motion when the second line becomes its own clip", async () => {
     const { build, project, p, proj, analysis, audioManifest } = await fixture();
     const timeline = build([[0], [1]]);
@@ -363,7 +378,7 @@ describe("Shorts source scene regression", () => {
       renderSegmentPng: async () => makePngHeader(1080, 1920, 77),
     });
     const segments = p.videoExportCalls[0]!.segments;
-    expect(segments.map(s => s.motionSteps)).toEqual([10, undefined, undefined]);
+    expect(segments.map(s => s.motionSteps)).toEqual([10, undefined, 4]);
     expect(segments.map(({ motionSteps, motionStepMs, ...rest }) => rest)).toEqual(original);
     expect(generateSrt(timeline)).toEqual(srt);
     const first = timeline.lines[0]!;

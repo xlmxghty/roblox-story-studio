@@ -1,3 +1,4 @@
+import { LISTENER_SCALE } from "./motion";
 import type { VideoFormat } from "../types";
 import { wrapSubtitleText } from "./srt";
 import { VIDEO_RESOLUTIONS, type SubtitlePosition } from "./types";
@@ -109,48 +110,9 @@ export function computeCoverCrop(
   return { sx: 0, sy: (srcH - sh) * 0.45, sw: srcW, sh };
 }
 
-/** Picks up to 4 characters to display in the frame, always ensuring the active speaker is visible. */
-function selectVisibleCharacters(
-  characters: LayoutCharacterInput[],
-  activeSpeakerId: string | null,
-): LayoutCharacterInput[] {
-  if (characters.length <= 4) return characters;
-  const activeIdx = activeSpeakerId ? characters.findIndex((c) => c.id === activeSpeakerId) : -1;
-  if (activeIdx < 0 || activeIdx < 4) return characters.slice(0, 4);
-  const picked = characters.slice(0, 3);
-  picked.push(characters[activeIdx]!);
-  return picked;
-}
-
-function horizontalCenters(count: number, format: VideoFormat, width: number, safe: SafeMargins): number[] {
-  if (format === "16:9") {
-    const ratiosByCount: Record<number, number[]> = {
-      1: [0.5],
-      2: [0.3, 0.7],
-      3: [0.22, 0.5, 0.78],
-      4: [0.16, 0.385, 0.615, 0.84],
-    };
-    const ratios = ratiosByCount[count] ?? [0.5];
-    return ratios.map((r) => Math.round(width * r));
-  }
-
-  // For 9:16 Shorts, center inside the Shorts-safe horizontal band (slightly left of the right icon rail).
-  const bandLeft = safe.left;
-  const bandRight = width - safe.right;
-  const bandW = bandRight - bandLeft;
-  const ratiosByCount: Record<number, number[]> = {
-    1: [0.5],
-    2: [0.29, 0.71],
-    3: [0.2, 0.5, 0.8],
-    4: [0.16, 0.39, 0.61, 0.84],
-  };
-  const ratios = ratiosByCount[count] ?? [0.5];
-  return ratios.map((r) => Math.round(bandLeft + bandW * r));
-}
-
 /**
  * Pure deterministic layout engine for 16:9 (1920×1080) and 9:16 (1080×1920) Roblox story frames:
- * - Positions 1–4 scene characters cleanly inside safe areas;
+ * - Positions all scene characters cleanly inside safe areas;
  * - Emphasizes the active speaker and gently dims listeners;
  * - Places subtitles either directly above the speaking character (never overlapping their face)
  *   or centered in the bottom safe band (never covering faces or YouTube Shorts UI).
@@ -170,13 +132,16 @@ export function computeFrameLayout(input: {
   // Keep the same shot through the pause following a line, including its floor anchor.
   const close = input.closeFraming;
   const vertical = input.format === "9:16";
-  const lead = close && input.focus && input.characters.find(c => c.id === input.focus?.speakerId);
-  const reaction = ["surprised", "scared", "angry", "sad"].includes(input.focus?.emotion ?? "");
-  const visible = lead && (vertical || reaction) ? [lead] :
-    selectVisibleCharacters(input.characters, close ? input.focus?.speakerId ?? null : input.activeSpeakerId);
+  const visible = input.characters;
   const count = visible.length;
-
-  const centers = horizontalCenters(count, input.format, width, safe);
+  // Grid geometry depends only on the scene, never on the current pose or speaker.
+  const rows = Math.max(1, Math.ceil(Math.sqrt(count / (vertical ? 2 : 4))));
+  const cols = Math.max(1, Math.ceil(count / rows));
+  const band = width - safe.left - safe.right;
+  const cell = band / cols;
+  const bottom = height - (vertical ? safe.bottom + 20 : 34)
+    - (rows > 1 || (vertical && count > 1) ? 244 : 0);
+  const rowHeight = (bottom - safe.top - 248) / rows;
 
   // Base character heights tuned so characters are bold & clear while leaving generous headroom above faces.
   const baseHeight = close ? (vertical ? (count === 1 ? 1080 : 720) : (count === 1 ? 750 : 665)) :
@@ -210,27 +175,23 @@ export function computeFrameLayout(input: {
             ? 275
             : 215;
 
-  const baseBottomY = input.format === "16:9" ? height - 34 : height - safe.bottom - 20;
-
   const characterSlots: CharacterSlotLayout[] = visible.map((char, idx) => {
     const isSpeaking = Boolean(input.activeSpeakerId && char.id === input.activeSpeakerId);
     const hasAnySpeaker = Boolean(input.activeSpeakerId);
-    const scale = close ? 1 : isSpeaking ? 1.06 : hasAnySpeaker ? 0.94 : 1.0;
-    const liftY = close ? 0 : isSpeaking ? 14 : 0;
-
+    const focused = (input.activeSpeakerId ?? input.focus?.speakerId) === char.id;
+    const row = Math.floor(idx / cols);
+    const inRow = Math.min(cols, count - row * cols);
+    const cx = Math.round(safe.left + band / 2 + (idx % cols - (inRow - 1) / 2) * cell);
+    const floor = Math.round(bottom - (rows - row - 1) * rowHeight);
     const rawAspect = char.imageAspect && Number.isFinite(char.imageAspect) && char.imageAspect > 0 ? char.imageAspect : 0.72;
     const clampedAspect = Math.max(0.45, Math.min(1.15, rawAspect));
 
-    let boxH = Math.round(baseHeight * scale);
-    let boxW = Math.round(boxH * clampedAspect);
-    if (boxW > maxSlotWidth) {
-      boxW = maxSlotWidth;
-      boxH = Math.round(boxW / clampedAspect);
-    }
-
-    const cx = centers[idx] ?? Math.round(width / 2);
-    const x = Math.round(Math.max(safe.left, Math.min(width - safe.right - boxW, cx - boxW / 2)));
-    const y = Math.round(baseBottomY - boxH - liftY);
+    const peak = Math.min(baseHeight, rowHeight - 12, Math.min(maxSlotWidth, cell * 0.94) / clampedAspect);
+    const scale = focused || count === 1 ? 1 : LISTENER_SCALE;
+    const boxH = Math.max(1, Math.round(peak * scale));
+    const boxW = Math.max(2, 2 * Math.round(peak * clampedAspect * scale / 2));
+    const x = cx - boxW / 2;
+    const y = floor - boxH;
 
     return {
       characterId: char.id,
@@ -315,7 +276,7 @@ export function computeFrameLayout(input: {
     const desiredX = activeSlot.centerX - boxWidth / 2;
     boxX = Math.round(Math.max(safe.left, Math.min(width - safe.right - boxWidth, desiredX)));
     const clearanceAboveHead = 28;
-    const maxBottomY = activeSlot.box.y - clearanceAboveHead;
+    const maxBottomY = Math.min(...characterSlots.map(s => s.box.y)) - clearanceAboveHead;
     boxY = Math.round(Math.max(safe.top, maxBottomY - boxHeight));
     pointerX = Math.round(Math.max(boxX + 44, Math.min(boxX + boxWidth - 44, activeSlot.centerX)));
   } else {
